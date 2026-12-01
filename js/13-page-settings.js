@@ -813,9 +813,8 @@ function _supplierCyclesPanelHtml() {
   }).join("");
 
   const cycled = new Set(keys);
-  const suppliers = [...new Set((DB.parts || []).map(p => p.supplier).filter(Boolean))]
-    .filter(name => !cycled.has((typeof supplierKey === "function") ? supplierKey(name) : name.toLowerCase().trim()))
-    .sort((a, b) => a.localeCompare(b));
+  const suppliers = supplierNameList((DB.parts || []).map(p => p.supplier))
+    .filter(name => !cycled.has(supplierKey(name)));
   const options = suppliers.map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join("");
 
   return `<div class="panel">

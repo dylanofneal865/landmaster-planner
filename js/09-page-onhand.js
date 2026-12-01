@@ -19,7 +19,7 @@ registerRoute("onhand", () => {
     const q = OH_STATE.search.toLowerCase();
     parts = parts.filter(p => p.pn.toLowerCase().includes(q) || (p.desc||"").toLowerCase().includes(q));
   }
-  if (OH_STATE.supplier) parts = parts.filter(p => p.supplier === OH_STATE.supplier);
+  if (OH_STATE.supplier) parts = parts.filter(p => sameSupplier(p.supplier, OH_STATE.supplier));
   if (OH_STATE.status === "edited") parts = parts.filter(p => OH_STATE.edits.has(p.pn));
   else if (OH_STATE.status === "critical") parts = parts.filter(p => p.status === "critical");
   else if (OH_STATE.status === "warning") parts = parts.filter(p => p.status === "warning");
@@ -38,7 +38,7 @@ registerRoute("onhand", () => {
     }
   });
 
-  const suppliers = [...new Set(stats.map(p => p.supplier))].sort();
+  const suppliers = supplierNameList(stats.map(p => p.supplier));
   const editCount = OH_STATE.edits.size;
 
   // Compute net delta of pending edits
@@ -80,7 +80,7 @@ registerRoute("onhand", () => {
           </select>
           <select class="select" onchange="OH_STATE.supplier = this.value; refresh()">
             <option value="">All suppliers</option>
-            ${suppliers.map(s => `<option value="${esc(s)}" ${OH_STATE.supplier===s?'selected':''}>${esc(s)}</option>`).join("")}
+            ${suppliers.map(s => `<option value="${esc(s)}" ${sameSupplier(OH_STATE.supplier, s)?'selected':''}>${esc(s)}</option>`).join("")}
           </select>
           <div class="grow"></div>
           <span class="muted tiny">Sort:</span>

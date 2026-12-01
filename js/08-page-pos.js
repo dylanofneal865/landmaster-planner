@@ -100,7 +100,7 @@ function posSortHeader(key, dir) {
 function posHeaderValue(po, key) {
   let value = "";
   if (key === "num") value = po.num || "";
-  if (key === "supplier") value = po.supplier || "";
+  if (key === "supplier") value = supplierDisplayName(po.supplier);   // one entry per vendor
   if (key === "status") value = posDisplayStatus(po).label;
   return String(value).trim() || "(Blanks)";
 }

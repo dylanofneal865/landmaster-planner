@@ -943,7 +943,9 @@ function _bpApplyCurrentCheckedCount(buckets) {
 const _BP_NO_SUPPLIER_KEY = "(no supplier)";
 
 function _bpApplySupplierKey(r) {
-  return r.supplier ? r.supplier : _BP_NO_SUPPLIER_KEY;
+  // supplierDisplayName folds every spelling of a vendor to one label,
+  // so the filter lists (and toggles) each vendor once.
+  return r.supplier ? (supplierDisplayName(r.supplier) || r.supplier) : _BP_NO_SUPPLIER_KEY;
 }
 
 function _bpApplyIsRowVisible(r) {

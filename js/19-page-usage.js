@@ -711,7 +711,7 @@ function renderBaseBomUsage() {
     const q = BBU_STATE.search.toLowerCase();
     rows = rows.filter(p => p.pn.toLowerCase().includes(q) || (p.desc || "").toLowerCase().includes(q));
   }
-  if (BBU_STATE.supplier) rows = rows.filter(p => p.supplier === BBU_STATE.supplier);
+  if (BBU_STATE.supplier) rows = rows.filter(p => sameSupplier(p.supplier, BBU_STATE.supplier));
 
   // Effective-daily resolver. Sort, KPIs, displayed cell value, and the
   // MISSING RATE flag all read from this so they can never disagree —
@@ -754,7 +754,7 @@ function renderBaseBomUsage() {
   const withoutRate = total - withRate;
   const avgDaily = withRate > 0 ? rated.reduce((s, p) => s + _bbuEffDaily(p), 0) / withRate : 0;
 
-  const suppliers = [...new Set(parts.map(p => p.supplier).filter(Boolean))].sort();
+  const suppliers = supplierNameList(parts.map(p => p.supplier));
   const isMonthly = BBU_STATE.displayMode === "monthly";
 
   $("#main").innerHTML = `
@@ -803,7 +803,7 @@ function renderBaseBomUsage() {
               </div>
               <select class="select" onchange="BBU_STATE.supplier = this.value; refresh()">
                 <option value="">All suppliers</option>
-                ${suppliers.map(s => `<option value="${esc(s)}" ${BBU_STATE.supplier === s ? 'selected' : ''}>${esc(s)}</option>`).join("")}
+                ${suppliers.map(s => `<option value="${esc(s)}" ${sameSupplier(BBU_STATE.supplier, s) ? 'selected' : ''}>${esc(s)}</option>`).join("")}
               </select>
               <select class="select" onchange="BBU_STATE.sortBy = this.value; refresh()">
                 <option value="missing"   ${BBU_STATE.sortBy === 'missing'   ? 'selected' : ''}>No-rate first</option>

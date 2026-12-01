@@ -87,12 +87,16 @@ function followUpCount() {
 // groups sorted by worst days-late desc (alpha tiebreak), or by supplier name
 // when sortBy === "supplier".
 function groupFollowUps(followUps, sortBy) {
+  // Keyed on supplierKey() so two spellings of one vendor land in one
+  // group; the group is labelled with supplierDisplayName().
   const bySupplier = new Map();
   for (const fu of followUps) {
-    if (!bySupplier.has(fu.supplier)) bySupplier.set(fu.supplier, []);
-    bySupplier.get(fu.supplier).push(fu);
+    const key = supplierKey(fu.supplier) || String(fu.supplier || "—");
+    if (!bySupplier.has(key)) bySupplier.set(key, []);
+    bySupplier.get(key).push(fu);
   }
-  const groups = [...bySupplier.entries()].map(([supplier, lines]) => {
+  const groups = [...bySupplier.values()].map((lines) => {
+    const supplier = supplierDisplayName(lines[0].supplier) || "—";
     const sorted = lines.slice().sort((a, b) => b.daysPastDue - a.daysPastDue);
     return {
       supplier, lines: sorted, count: sorted.length,
@@ -1733,7 +1737,7 @@ function draftCoverageExpediteRow(idx) {
     : _expediteSubjectSinglePullIn(firstPo, needBy, g.part.pn);
   const intro = _expediteIntro({ multi: expLines.length > 1, anyOverdue, anyPullIn });
   const body = _assembleExpediteEmail({
-    supplier: g.primarySupplier || "",
+    supplier: supplierDisplayName(g.primarySupplier),
     intro,
     poBlocks,
   });
@@ -1766,15 +1770,10 @@ function draftCoverageExpediteAll() {
     showToast("All at-risk parts already followed up this session", "warn");
     return;
   }
-  // Group by primarySupplier — ONE email per supplier, always.
+  // Group by vendor — ONE email per supplier, always.
   // Cross-supplier bundling would send factually wrong content
   // (a supplier reading about parts they don't own).
-  const bySupplier = new Map();
-  for (const g of pending) {
-    const key = g.primarySupplier || "—";
-    if (!bySupplier.has(key)) bySupplier.set(key, []);
-    bySupplier.get(key).push(g);
-  }
+  const bySupplier = _cgSupplierGroups(pending);
   if (bySupplier.size === 0) {
     showToast("Nothing to draft", "warn");
     return;
@@ -1788,6 +1787,27 @@ function draftCoverageExpediteAll() {
   _cgOpenDraftPicker(bySupplier);
 }
 
+// Coverage Gaps rows → one group per vendor. primarySupplier comes off
+// the covering PO on some rows and off the part on others, and the two
+// tables spell the same vendor differently, so the group key is
+// supplierKey() and the label is supplierDisplayName(). Rows with no
+// supplier at all share the "—" group. `onlyKeys` (a Set) limits the
+// result to the vendors ticked in the picker.
+const _CG_NO_SUPPLIER_KEY = "—";
+function _cgSupplierGroups(gaps, onlyKeys) {
+  const groups = new Map();   // key → { key, name, list }
+  for (const g of gaps) {
+    const raw = String((g && g.primarySupplier) || "").trim();
+    const key = (raw && supplierKey(raw)) || _CG_NO_SUPPLIER_KEY;
+    if (onlyKeys && !onlyKeys.has(key)) continue;
+    if (!groups.has(key)) {
+      groups.set(key, { key, name: raw ? supplierDisplayName(raw) : _CG_NO_SUPPLIER_KEY, list: [] });
+    }
+    groups.get(key).list.push(g);
+  }
+  return groups;
+}
+
 // Picker modal — stateless, rebuilt each open, no persistence between
 // invocations. Checkbox state lives entirely in the DOM; the primary
 // button reads it at submit via data-supplier attributes.
@@ -1797,11 +1817,13 @@ function _cgOpenDraftPicker(bySupplier) {
   // expedite lines. Same _coverageGapExpediteLines helper the drafter
   // uses, so the counts match what the emails will actually cover.
   const options = [];
-  for (const [supplier, list] of bySupplier.entries()) {
+  for (const [key, grp] of bySupplier.entries()) {
+    const list = grp.list;
     const allExpLines = list.flatMap(_coverageGapExpediteLines);
     const distinctPOs = new Set(allExpLines.map(l => l.poNum));
     options.push({
-      key: supplier,
+      key,
+      name: grp.name,
       partCount: list.length,
       poCount: distinctPOs.size,
     });
@@ -1811,7 +1833,7 @@ function _cgOpenDraftPicker(bySupplier) {
   const rows = options.map(o => `
     <label style="display:flex;gap:8px;align-items:center;padding:6px 10px;cursor:pointer;border-bottom:1px solid var(--line-soft);font-size:12px">
       <input type="checkbox" class="cg-draft-picker-cb" data-supplier="${esc(o.key)}" onclick="_cgDraftPickerUpdateCount()">
-      <span style="flex:1"><strong>${esc(o.key)}</strong></span>
+      <span style="flex:1"><strong>${esc(o.name)}</strong></span>
       <span class="muted tiny mono">${o.partCount} part${o.partCount === 1 ? "" : "s"} &middot; ${o.poCount} PO${o.poCount === 1 ? "" : "s"}</span>
     </label>
   `).join("");
@@ -1871,15 +1893,11 @@ function _draftCoverageExpeditesFor(supplierKeys) {
   const gaps = (window._COVERAGE_GAPS || []);
   const rowHandled = (g) => (g._st ? g._st.all : _cgHandledState(g).all);
   const pending = gaps.filter(g => !rowHandled(g));
-  const bySupplier = new Map();
-  for (const g of pending) {
-    const key = g.primarySupplier || "—";
-    if (!keySet.has(key)) continue;
-    if (!bySupplier.has(key)) bySupplier.set(key, []);
-    bySupplier.get(key).push(g);
-  }
+  const bySupplier = _cgSupplierGroups(pending, keySet);
   let opened = 0;
-  for (const [supplier, list] of bySupplier.entries()) {
+  for (const grp of bySupplier.values()) {
+    const supplier = grp.name;   // display name: greeting + contact lookup
+    const list = grp.list;
     // Flatten every gap for this supplier into expedite lines, then
     // group by PO within THIS supplier's email so the same email
     // never spans multiple suppliers but does cluster multiple lines
@@ -1943,12 +1961,17 @@ function findSupplierContact({ vendorId, supplier } = {}) {
   if (!map || !map.size) return null;
   const vid = String(vendorId || "").trim();
   if (vid && map.has(vid)) return map.get(vid);
+  // Name match: the contact-name key (above) OR the planner-wide
+  // supplierKey(), so the contact is found whichever spelling the row
+  // carries and it agrees with how the page grouped the vendor.
   const key = _contactNameKey(supplier);
-  if (!key) return null;
+  const sKey = (typeof supplierKey === "function") ? supplierKey(supplier) : "";
+  if (!key && !sKey) return null;
+  const same = (n) => !!n && ((!!key && _contactNameKey(n) === key) || (!!sKey && supplierKey(n) === sKey));
   for (const c of map.values()) {
     if (!c) continue;
-    if (_contactNameKey(c.supplier) === key) return c;
-    if (Array.isArray(c.aliases) && c.aliases.some(a => _contactNameKey(a) === key)) return c;
+    if (same(c.supplier)) return c;
+    if (Array.isArray(c.aliases) && c.aliases.some(same)) return c;
   }
   return null;
 }

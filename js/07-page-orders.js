@@ -237,7 +237,7 @@ function oqHeaderValue(p, key) {
 
   if (key === "pn") value = p.pn || "";
   if (key === "desc") value = p.desc || "";
-  if (key === "supplier") value = p.supplier || "";
+  if (key === "supplier") value = supplierDisplayName(p.supplier);   // one entry per vendor
   if (key === "lead") value = `${Number(p.leadDays || 0)}d`;
 
   return String(value).trim() || "(Blanks)";
@@ -409,7 +409,7 @@ function renderOrderQueueFor(itemType) {
   let filtered = needsOrder;
   if (OQ_STATE.filter === "critical") filtered = filtered.filter(p => p.status === "critical");
   if (OQ_STATE.filter === "warning") filtered = filtered.filter(p => p.status === "warning");
-  if (OQ_STATE.supplier) filtered = filtered.filter(p => p.supplier === OQ_STATE.supplier);
+  if (OQ_STATE.supplier) filtered = filtered.filter(p => sameSupplier(p.supplier, OQ_STATE.supplier));
   if (OQ_STATE.buyer) filtered = filtered.filter(p => p.buyer === OQ_STATE.buyer);
   if (OQ_STATE.search) {
     const q = OQ_STATE.search.toLowerCase();
@@ -515,7 +515,7 @@ function renderOrderQueueFor(itemType) {
     return OQ_STATE.sortDir === "desc" ? -cmp : cmp;
   });
 
-  const suppliers = [...new Set(needsOrder.map(p => p.supplier))].sort();
+  const suppliers = supplierNameList(needsOrder.map(p => p.supplier));
   const buyers = [...new Set(needsOrder.map(p => p.buyer))].sort();
 
   $("#main").innerHTML = `
@@ -539,7 +539,7 @@ function renderOrderQueueFor(itemType) {
           </select>
           <select class="select" onchange="OQ_STATE.supplier = this.value; refresh()">
             <option value="">All suppliers</option>
-            ${suppliers.map(s => `<option value="${esc(s)}" ${OQ_STATE.supplier===s?'selected':''}>${esc(s)}</option>`).join("")}
+            ${suppliers.map(s => `<option value="${esc(s)}" ${sameSupplier(OQ_STATE.supplier, s)?'selected':''}>${esc(s)}</option>`).join("")}
           </select>
           <select class="select" onchange="OQ_STATE.buyer = this.value; refresh()">
             <option value="">All buyers</option>

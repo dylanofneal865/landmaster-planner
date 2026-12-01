@@ -232,7 +232,11 @@ function draftOrderTotals() {
     // this value, so the override propagates automatically. part.supplier
     // is NEVER written from here.
     const override = (item._supplierOverride && String(item._supplierOverride).trim()) || "";
-    const supplier = override || part.supplier || "(No supplier)";
+    // supplierDisplayName folds every spelling of a vendor to one name,
+    // so an override picked from PO history ("Fastenal") groups with the
+    // vendor's catalog lines ("FASTENAL COMPANY") instead of opening a
+    // second group in the drawer and the PDF.
+    const supplier = supplierDisplayName(override || part.supplier) || "(No supplier)";
     if (!groups[supplier]) groups[supplier] = { lines: [], subtotal: 0 };
     // Per-line vendor-cost override — when the user picked a supplier that
     // had PO history, _costOverride carries that vendor's lastCost at pick
@@ -370,7 +374,7 @@ function openDraftOrderDrawer(opts) {
   // historical vendors, since alternate-sourcing means the target vendor
   // hasn't necessarily supplied THIS pn before). The per-part vendor
   // datalist below is populated separately from suppliersForPart(pn).
-  const _allSuppliers = [...new Set((DB.parts || []).map(p => p && p.supplier).filter(Boolean))].sort();
+  const _allSuppliers = supplierNameList((DB.parts || []).map(p => p && p.supplier));
 
   const html = `
     <div class="drawer-head">
@@ -495,10 +499,13 @@ function openDraftOrderDrawer(opts) {
                   // fires when a picked vendor's lastCost lands on the line.
                   const _overrideRaw = _item ? (_item._supplierOverride || "") : "";
                   const _primary = part.supplier || "";
-                  const _isOverridden = !!(_overrideRaw && _overrideRaw.trim() && _overrideRaw.trim() !== _primary);
-                  const _typoHint = _overrideRaw
+                  const _isOverridden = !!(_overrideRaw && _overrideRaw.trim() && !sameSupplier(_overrideRaw, _primary));
+                  // No hint when the "suggestion" is just another spelling
+                  // of the same vendor: the line already groups with it.
+                  const _typoHintRaw = _overrideRaw
                     ? _draftSupplierTypoHint(_overrideRaw, _allSuppliers)
                     : null;
+                  const _typoHint = (_typoHintRaw && !sameSupplier(_typoHintRaw, _overrideRaw)) ? _typoHintRaw : null;
                   const _typoHintHtml = _typoHint
                     ? `<div class="tiny" style="margin-top:2px;color:var(--warn-d,var(--warn,#c47500))">did you mean <a href="#" onclick="event.preventDefault(); draftOrderSetSupplier('${esc(part.pn)}', ${JSON.stringify(_typoHint).replace(/"/g,'&quot;')})" style="color:inherit;text-decoration:underline">${esc(_typoHint)}</a>?</div>`
                     : "";
@@ -701,19 +708,9 @@ function draftAddDefaultQty(part) {
 // supplier's other lines instead of opening a near-duplicate group.
 // Anything else is kept as typed.
 function _draftCanonSupplier(value) {
-  const raw = String(value || "").trim();
-  if (!raw) return "";
-  const loose = s => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
-  const norm = loose(raw);
-  if (!norm) return raw;
-  let hit = null;
-  for (const p of (DB.parts || [])) {
-    const s = p && p.supplier;
-    if (!s) continue;
-    if (s === raw) return raw;
-    if (!hit && loose(s) === norm) hit = s;
-  }
-  return hit || raw;
+  // Shared helper (js/02-utils.js): same vendor under supplierKey() →
+  // that vendor's display name; anything else comes back as typed.
+  return supplierDisplayName(value);
 }
 
 function _draftNewOneOffId() {
@@ -1348,7 +1345,7 @@ function draftOrderSetSupplier(pn, value) {
     // po.supplier strings the sync writes). Free-text vendors won't match
     // → _costOverride stays null → line keeps the current cost provenance.
     const history = (typeof suppliersForPart === "function") ? suppliersForPart(pn) : [];
-    const match = history.find(h => h.supplier === trimmed);
+    const match = history.find(h => h.supplier === trimmed) || history.find(h => sameSupplier(h.supplier, trimmed));
     if (match && Number.isFinite(Number(match.lastCost)) && match.lastCost > 0) {
       existing._costOverride = Number(match.lastCost);
       existing._costOverrideDate = match.lastDate ? (match.lastDate instanceof Date ? match.lastDate.toISOString() : String(match.lastDate)) : null;

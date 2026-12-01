@@ -112,12 +112,85 @@ const parseDateLocal = (d) => {
 // the original.
 function supplierKey(name) {
   if (!name) return "";
-  return String(name)
+  const key = String(name)
     .toLowerCase()
     .replace(/[.,''`]/g, "")                                     // punctuation
     .replace(/\b(inc|llc|l l c|corp|corporation|co|company|ltd|limited)\b/g, "")   // legal suffixes
     .replace(/\s+/g, " ")
     .trim();
+  // A name that is nothing but a legal suffix ("Co.") strips to "".
+  // Fall back to the plain folded name so it still gets a key of its own.
+  return key || String(name).toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+/* ── One vendor, one name (v-supplier-key) ─────────────────────────
+   The parts table and the pos table spell the same vendor differently
+   ("MOR-RYDE INTERNATIONAL, INC" vs "Mor-Ryde International, Inc").
+   Everything that GROUPS or MATCHES by supplier goes through
+   supplierKey(); everything that LABELS a group goes through
+   supplierDisplayName(). Display and grouping only: the stored
+   p.supplier / po.supplier strings are never rewritten.
+
+   Display rule: the PO table's spelling when any PO exists for that
+   vendor, otherwise the parts spelling. When one table has several
+   spellings under a key, the one on the most rows wins (alphabetical
+   on a tie) so the label is stable from render to render. */
+let _supplierNameIdx = null;
+function _supplierNameIndex() {
+  const hasDB = (typeof DB !== "undefined" && DB);
+  const parts = (hasDB && Array.isArray(DB.parts)) ? DB.parts : [];
+  const pos = (hasDB && Array.isArray(DB.pos)) ? DB.pos : [];
+  const ver = (typeof _statusCacheVer !== "undefined") ? _statusCacheVer : 0;
+  const c = _supplierNameIdx;
+  if (c && c.parts === parts && c.pos === pos && c.nParts === parts.length && c.nPos === pos.length && c.ver === ver) return c.map;
+  const tally = new Map();   // key → { po: Map(name → rows), part: Map(name → rows) }
+  const add = (name, side) => {
+    const raw = String(name == null ? "" : name).trim();
+    if (!raw) return;
+    const k = supplierKey(raw);
+    if (!k) return;
+    let t = tally.get(k);
+    if (!t) { t = { po: new Map(), part: new Map() }; tally.set(k, t); }
+    t[side].set(raw, (t[side].get(raw) || 0) + 1);
+  };
+  for (const po of pos) if (po) add(po.supplier, "po");
+  for (const p of parts) if (p) add(p.supplier, "part");
+  const pick = (m) => {
+    let best = null, bestN = -1;
+    for (const [name, n] of m) {
+      if (n > bestN || (n === bestN && name < best)) { best = name; bestN = n; }
+    }
+    return best;
+  };
+  const map = new Map();
+  for (const [k, t] of tally) map.set(k, t.po.size ? pick(t.po) : pick(t.part));
+  _supplierNameIdx = { parts, pos, nParts: parts.length, nPos: pos.length, ver, map };
+  return map;
+}
+
+// The one name to show for a vendor, whichever spelling the caller has.
+// Unknown names (free text, "—", one-off suppliers) come back as typed.
+function supplierDisplayName(name) {
+  const raw = String(name == null ? "" : name).trim();
+  if (!raw) return "";
+  return _supplierNameIndex().get(supplierKey(raw)) || raw;
+}
+
+// Distinct vendors from a list of raw names: one display name per
+// supplierKey, sorted A→Z ignoring case. Feeds every supplier dropdown.
+function supplierNameList(names) {
+  const byKey = new Map();
+  for (const n of (names || [])) {
+    const k = supplierKey(n);
+    if (k && !byKey.has(k)) byKey.set(k, supplierDisplayName(n));
+  }
+  return [...byKey.values()].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }) || (a < b ? -1 : a > b ? 1 : 0));
+}
+
+// True when two names are the same vendor under supplierKey().
+function sameSupplier(a, b) {
+  const k = supplierKey(a);
+  return !!k && k === supplierKey(b);
 }
 
 const ucFirst = s => s ? s.charAt(0).toUpperCase() + s.slice(1) : "";

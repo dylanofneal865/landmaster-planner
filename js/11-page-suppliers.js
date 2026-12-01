@@ -192,7 +192,7 @@ registerRoute("suppliers", () => {
     if (!rawNamesByKey.has(key)) rawNamesByKey.set(key, new Set());
     rawNamesByKey.get(key).add(raw);
     if (!map.has(key)) map.set(key, {
-      name: raw, key, parts: 0, critical: 0, warning: 0, ohValue: 0, openPOs: 0, openPOValue: 0,
+      name: supplierDisplayName(raw) || raw, key, parts: 0, critical: 0, warning: 0, ohValue: 0, openPOs: 0, openPOValue: 0,
       ltSum: 0, ltCount: 0, partsList: [],
     });
     const a = map.get(key);
@@ -501,14 +501,14 @@ function deleteSupplierByName(supplierName) {
   if (Array.isArray(DB.suppliers)) {
     DB.suppliers = DB.suppliers.filter(s => {
       const supplierRecordName = s.name || s.supplier || s.vendor || "";
-      return supplierRecordName.toLowerCase() !== supplierName.toLowerCase();
+      return !sameSupplier(supplierRecordName, supplierName);
     });
   }
 
   // Unassign supplier from parts
   if (Array.isArray(DB.parts)) {
     DB.parts.forEach(p => {
-      if ((p.supplier || "").toLowerCase() === supplierName.toLowerCase()) {
+      if (sameSupplier(p.supplier, supplierName)) {
         p.supplier = "";
       }
     });

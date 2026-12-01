@@ -78,11 +78,11 @@ function buildCmdItems(query) {
       });
     }
     // Suppliers
-    const sups = [...new Set(DB.parts.map(p => p.supplier))]
-      .filter(s => s && s.toLowerCase().includes(q))
+    // One entry per vendor (supplierKey), matched on any of its spellings.
+    const sups = supplierNameList(DB.parts.map(p => p.supplier).filter(s => s && s.toLowerCase().includes(q)))
       .slice(0, 5);
     for (const s of sups) {
-      const cnt = DB.parts.filter(p => p.supplier === s).length;
+      const cnt = DB.parts.filter(p => sameSupplier(p.supplier, s)).length;
       out.push({
         kind: "supplier",
         icon: "△",

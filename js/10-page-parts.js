@@ -1516,7 +1516,7 @@ registerRoute("parts", () => {
     const q = PARTS_STATE.search.toLowerCase();
     parts = parts.filter(p => p.pn.toLowerCase().includes(q) || (p.desc||"").toLowerCase().includes(q) || (p.supplier||"").toLowerCase().includes(q));
   }
-  if (PARTS_STATE.supplier) parts = parts.filter(p => p.supplier === PARTS_STATE.supplier);
+  if (PARTS_STATE.supplier) parts = parts.filter(p => sameSupplier(p.supplier, PARTS_STATE.supplier));
   if (PARTS_STATE.category) parts = parts.filter(p => p.category === PARTS_STATE.category);
   if (PARTS_STATE.partClass) parts = parts.filter(p => p.partClass === PARTS_STATE.partClass);
 
@@ -1553,7 +1553,7 @@ registerRoute("parts", () => {
     return cmp * dir;
   });
 
-  const suppliers = [...new Set(stats.map(p => p.supplier))].sort();
+  const suppliers = supplierNameList(stats.map(p => p.supplier));
   const categories = [...new Set(stats.map(p => p.category).filter(Boolean))].sort();
   const totalValue = parts.reduce((s,p) => s + (p.onHand||0)*(p.cost||0), 0);
 
@@ -1577,7 +1577,7 @@ registerRoute("parts", () => {
           </div>
           <select class="select" onchange="PARTS_STATE.supplier = this.value; refresh()">
             <option value="">All suppliers</option>
-            ${suppliers.map(s => `<option value="${esc(s)}" ${PARTS_STATE.supplier===s?'selected':''}>${esc(s)}</option>`).join("")}
+            ${suppliers.map(s => `<option value="${esc(s)}" ${sameSupplier(PARTS_STATE.supplier, s)?'selected':''}>${esc(s)}</option>`).join("")}
           </select>
           ${categories.length > 0 ? `
             <select class="select" onchange="PARTS_STATE.category = this.value; refresh()">
