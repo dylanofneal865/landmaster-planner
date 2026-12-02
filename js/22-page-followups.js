@@ -2355,6 +2355,85 @@ function _transitionGapsPanelHtml(rows) {
       </div>`;
 }
 
+/* ── Coverage Gaps table sort (v-cg-sort) ──────────────────────────
+   DISPLAY ORDER ONLY. window._COVERAGE_GAPS, each row's _idx and
+   therefore the Move up / Draft all expedites paths keep the default
+   order whatever the table is sorted by; the sort just decides which
+   order the rows are painted in.
+
+   Click a header: A→Z / low→high. Click it again: reversed. Third
+   click: back to the default order. The choice is remembered in
+   localStorage. key "" = default order. */
+const CG_SORT_STORAGE_KEY = "landmaster.coverageGaps.sort.v1";
+const CG_SORT_KEYS = ["supplier", "outOn", "wantBy", "gap", "short"];
+let CG_SORT = (() => {
+  try {
+    const s = JSON.parse(localStorage.getItem(CG_SORT_STORAGE_KEY) || "null");
+    if (s && CG_SORT_KEYS.includes(s.key)) return { key: s.key, dir: s.dir === "desc" ? "desc" : "asc" };
+  } catch (_) {}
+  return { key: "", dir: "asc" };
+})();
+
+function cgSetSort(key) {
+  if (!CG_SORT_KEYS.includes(key)) return;
+  if (CG_SORT.key !== key) CG_SORT = { key, dir: "asc" };
+  else if (CG_SORT.dir === "asc") CG_SORT = { key, dir: "desc" };
+  else CG_SORT = { key: "", dir: "asc" };
+  try {
+    if (CG_SORT.key) localStorage.setItem(CG_SORT_STORAGE_KEY, JSON.stringify(CG_SORT));
+    else localStorage.removeItem(CG_SORT_STORAGE_KEY);
+  } catch (_) {}
+  refresh();
+}
+
+// Supplier shown (and sorted) for a row: the covering PO's supplier,
+// else the part's. That is exactly g.primarySupplier, the same field
+// Draft all expedites groups on, so the column and the emails agree.
+function _cgRowSupplierKey(g) {
+  const raw = String((g && g.primarySupplier) || "").trim();
+  return raw ? supplierKey(raw) : "";
+}
+
+// Sort value per column. Mirrors the eff* fallbacks the row render uses
+// (overdue-risk runout / shortfall), so a column sorts on what it shows.
+// null = nothing to show ("—"); those rows go last in both directions.
+function _cgSortValue(g, key) {
+  const risk = g.overdueRisk || null;
+  if (key === "supplier") return _cgRowSupplierKey(g) || null;
+  if (key === "outOn") { const d = g.gapStart || (risk && risk.runoutDate) || null; return d ? d.getTime() : null; }
+  if (key === "wantBy") { const d = g.targetArrivalDate || TODAY; return d ? d.getTime() : null; }
+  if (key === "gap") return g.gapDays != null ? Number(g.gapDays) : null;
+  if (key === "short") { const v = g.shortfall != null ? g.shortfall : (risk ? risk.shortfall : 0); return v != null ? Number(v) : null; }
+  return null;
+}
+
+// Rows in display order. Stable: ties (every row of one supplier, equal
+// dates…) keep the default order in BOTH directions.
+function _cgSortedForDisplay(gaps) {
+  const key = CG_SORT.key;
+  if (!key) return gaps;
+  const sign = CG_SORT.dir === "desc" ? -1 : 1;
+  return gaps
+    .map((g, i) => ({ g, i, v: _cgSortValue(g, key) }))
+    .sort((a, b) => {
+      if (a.v === null || b.v === null) {
+        if (a.v !== b.v) return a.v === null ? 1 : -1;
+        return a.i - b.i;
+      }
+      if (a.v < b.v) return -sign;
+      if (a.v > b.v) return sign;
+      return a.i - b.i;
+    })
+    .map(x => x.g);
+}
+
+function _cgSortTh(key, label, cls, style) {
+  const active = CG_SORT.key === key;
+  const arrow = active ? `<span class="sort-ind" style="margin-left:2px">${CG_SORT.dir === "desc" ? "▼" : "▲"}</span>` : "";
+  const next = !active ? "sort" : (CG_SORT.dir === "asc" ? "reverse the sort" : "go back to the default order");
+  return `<th class="sortable${cls ? " " + cls : ""}"${style ? ` style="${style}"` : ""} onclick="cgSetSort('${key}')" title="Click to ${next}" aria-sort="${active ? (CG_SORT.dir === "desc" ? "descending" : "ascending") : "none"}">${label}${arrow}</th>`;
+}
+
 function renderCoverageGaps() {
   const _allCoverageGapsRaw = computeCoverageGaps();
   // v-handoff: broken chains render in their own panel above; drop any
@@ -2381,6 +2460,12 @@ function renderCoverageGaps() {
   // resolve when hide-sent is on. Mirrors the earlier inline behavior.
   coverageGaps.forEach((g, i) => { g._idx = i; });
   window._COVERAGE_GAPS = coverageGaps;
+  // v-cg-sort: paint order only (see CG_SORT). Rows still carry the
+  // default-order _idx assigned above.
+  const displayGaps = _cgSortedForDisplay(coverageGaps);
+  const _cgBySupplier = CG_SORT.key === "supplier";
+  const _cgSupplierCounts = new Map();
+  if (_cgBySupplier) for (const g of displayGaps) { const k = _cgRowSupplierKey(g); _cgSupplierCounts.set(k, (_cgSupplierCounts.get(k) || 0) + 1); }
 
   $("#main").innerHTML = `
     <div class="page">
@@ -2427,20 +2512,30 @@ function renderCoverageGaps() {
           <div class="tbl-wrap" style="overflow-x:hidden"><table class="tbl" style="table-layout:fixed">
             <thead><tr>
               <th>Part</th>
+              ${_cgSortTh("supplier", "Supplier", "", "width:128px")}
               <th class="right" style="width:70px">On Hand</th>
               <th class="right" style="width:60px">Daily</th>
-              <th style="width:90px">Out On</th>
+              ${_cgSortTh("outOn", "Out On", "", "width:90px")}
               <th>Covering PO</th>
-              <th style="width:90px">Want By</th>
-              <th class="right" style="width:55px">Gap</th>
-              <th class="right" style="width:65px">Short</th>
+              ${_cgSortTh("wantBy", "Want By", "", "width:90px")}
+              ${_cgSortTh("gap", "Gap", "right", "width:55px")}
+              ${_cgSortTh("short", "Short", "right", "width:65px")}
               <th style="width:138px">Actions</th>
               <th class="right" style="width:118px">Sent</th>
             </tr></thead>
             <tbody>
-              ${coverageGaps.map(g => {
+              ${displayGaps.map((g, _di) => {
                 const p = g.part;
                 const sentKey = _coverageGapKey(g);
+                // v-cg-sort: one display name per vendor (PO spelling),
+                // plus a small group label where the supplier changes
+                // when the table is sorted by supplier.
+                const _supName = supplierDisplayName(g.primarySupplier) || "";
+                const _supKey = _cgRowSupplierKey(g);
+                const _supCount = _cgSupplierCounts.get(_supKey) || 0;
+                const _groupLabel = (_cgBySupplier && (_di === 0 || _cgRowSupplierKey(displayGaps[_di - 1]) !== _supKey))
+                  ? `<tr class="cg-sup-group" data-cg-group="${esc(_supKey)}"><td colspan="11" style="padding:5px 12px;background:var(--bg-2);border-top:1px solid var(--line);font-size:11px;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;color:var(--t2)">${esc(_supName || "No supplier")} <span class="dim" style="font-weight:400;letter-spacing:0">· ${_supCount} part${_supCount === 1 ? "" : "s"}</span></td></tr>`
+                  : "";
                 // Unified handled state per row (precomputed in the page
                 // header). Fully-handled = every covering PO carries an
                 // active mark; partial = at least one but not all.
@@ -2555,9 +2650,10 @@ function renderCoverageGaps() {
                       ? `Marked sent on ${esc(sentOn)} — click to draft again`
                       : `Draft delivery move-up email to ${esc(g.primarySupplier || "supplier")} for PO ${esc(firstPoNum)} — deliver by ${esc(fmtDate(effWantBy))}`)
                   : `Draft order/quote request to ${esc(g.primarySupplier || "supplier")} — deliver by ${esc(fmtDate(effWantBy))}`;
-                return `
-                  <tr class="clickable" onclick="openPartDetail('${esc(p.pn)}')" style="${sentRowStyle}">
+                return `${_groupLabel}
+                  <tr class="clickable" data-cg-row="${esc(p.pn)}" onclick="openPartDetail('${esc(p.pn)}')" style="${sentRowStyle}">
                     <td class="pn" style="white-space:normal;word-break:break-word"><span style="${sentPnStyle}">${esc(p.pn)}</span><div class="dim tiny" style="font-family:var(--f-ui);margin-top:2px">${esc(p.desc || '')}</div></td>
+                    <td data-cg-supplier style="white-space:normal;word-break:break-word;font-size:12px">${_supName ? esc(_supName) : '<span class="dim">—</span>'}</td>
                     <td class="right num ${Number(p.onHand) <= 0 ? 'text-crit bold' : ''}">${fmtNum(p.onHand)}</td>
                     <td class="right num dim">${fmtNum(p.daily, 2)}</td>
                     <td>${outOnLabel}</td>
