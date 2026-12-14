@@ -30,11 +30,13 @@
 [functions."acumatica-kit-sync"]
   schedule = "0 6 * * *"
 
-# Daily Service-Usage sync -- runs once at 06:00 UTC. Computes 180-day rolling
-# daily-usage rate per LMCOMPO service part from the "LM Planner Service Usage"
-# GI and merge-safely writes it to parts.data.daily. Replaces the monthly
-# manual Excel Service-Usage Import; the Service Queue reads part.daily
-# (unchanged), so this simply refreshes the number every morning.
+# Daily Service-Usage sync -- 06:00 UTC. Rebuilds the sync-owned sales rows in
+# `usage` from the "LM Planner Service Usage" GI (last 13 months) and refreshes
+# the 180-day daily rate on SERVICE parts (parts.data.daily only).
+# This scheduled function only STARTS the run: the work does not fit in the
+# 30 s a scheduled function gets, so on the tick it POSTs to the background
+# function acumatica-service-usage-sync-background (15-minute limit, no stanza
+# here on purpose) and returns. Dry run / manual run: see that file's header.
 [functions."acumatica-service-usage-sync"]
   schedule = "0 6 * * *"
 
