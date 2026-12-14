@@ -413,7 +413,7 @@ test("setConfig keeps only known keys", async () => {
 });
 
 /* ---------- inbox + daily email ---------- */
-const flagRow = (o) => Object.assign({ key: "K", pn: "A", ref_nbr: "WIA00000001", trigger: "ADJ_IN", verdict: "NEVER THERE", status: "open", qty: 10, value: 100, tran_date: iso(-2),
+const flagRow = (o) => Object.assign({ key: "K", pn: "A", ref_nbr: "WIA00000001", type: "ADJ_IN", verdict: "NEVER THERE", status: "open", qty: 10, value: 100, tran_date: iso(-2),
   location: "LM0101", created_by: "someone", followup_count: 0, reason: null, emailed_at: null, answered_at: null, fixed_at: null, evidence: {}, split: { unbacked: 10, backed: 0 } }, o);
 
 test("inbox: sent-marks and answers go through the tab's own rules", async () => {
@@ -472,11 +472,13 @@ test("daily email: stored whole, numbered, with the flag behind each number", as
   supa.T("inv_watch_flags").set("A1", flagRow({ key: "A1", pn: "E", ref_nbr: "WIA00000015", status: "answered", reason: "will count", answered_at: old, emailed_at: old }));
   supa.T("inv_watch_flags").set("A2", flagRow({ key: "A2", pn: "E", ref_nbr: "WIA00000016", status: "answered", reason: "counted", answered_at: old, emailed_at: old, fixed_at: old }));
   supa.T("inv_watch_flags").set("X1", flagRow({ key: "X1", pn: "Z", ref_nbr: "WIA00000017", status: "closed" }));
+  supa.T("inv_watch_flags").set("M1", flagRow({ key: "M1", pn: "A", ref_nbr: "CIA00000018", created_by: "doneal", value: 99999 }));   // purchasing's own adjustment
   const cfg = I.configFromEnv({}, {});
   const d = await I.buildDigestState(supa, cfg, { to: ["inventory@whisperev.com"], cc: [] }, () => {}, new Date());
   assert.deepEqual(d.to, ["inventory@whisperev.com"]);
   assert.deepEqual(d.lines.map(l => [l.n, l.key, l.section]), [[1, "N2", "fresh"], [2, "N1", "fresh"], [3, "F1", "followUps"], [4, "A1", "notFixed"]]);   // B has 2 days of cover, so it leads
-  assert.deepEqual(d.forOwner.map(f => f.key), ["F2"]);          // two follow-ups, still no reason: comes to purchasing
+  assert.deepEqual(d.forOwner.map(f => f.key), ["F2", "M1"]);    // two follow-ups with no reason, and purchasing's own document
+  assert.ok(!d.body.includes("CIA00000018"));
   assert.match(d.body, /^Good (morning|afternoon),\n\nThis is an automated message\. Our system flagged the items below and needs a reason for each one\./);
   assert.match(d.body, /\n1\. .*WIA00000012/);
   assert.match(d.body, /\n4\. .*WIA00000015/);

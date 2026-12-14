@@ -206,6 +206,7 @@ function configFromEnv(e, stateCfg) {
     historyComplete: s.historyComplete != null ? !!s.historyComplete : String(e.INV_WATCH_HISTORY_COMPLETE || "") === "1",
     flagLookbackDays: Number(s.flagLookbackDays ?? e.INV_WATCH_FLAG_LOOKBACK_DAYS ?? 30),
     digestMax: Number(s.digestMax ?? e.INV_WATCH_DIGEST_MAX ?? 10),
+    ownUsers: Array.isArray(s.ownUsers) ? s.ownUsers : String(e.INV_WATCH_OWN_USERS ?? "doneal").split(",").map(x => x.trim()).filter(Boolean),
     // Finished units and other do-not-order items are adjusted for sales and
     // RMA paperwork, not stock accuracy. Flags open only for parts the
     // planner buys or builds with.
