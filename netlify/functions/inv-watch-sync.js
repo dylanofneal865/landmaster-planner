@@ -375,6 +375,16 @@ async function linesForPart(supa, pn) {
   }
   return all;
 }
+async function knownLines(supa, fromIso) {
+  const m = new Map();
+  for (let from = 0; from < 400000; from += 1000) {
+    const { data, error } = await supa.from("inv_transactions").select("id, released").gte("tran_date", fromIso).order("id", { ascending: true }).range(from, from + 999);
+    if (error) throw new Error(`inv_transactions read failed: ${error.message}`);
+    for (const r of data || []) m.set(r.id, r.released);
+    if (!data || data.length < 1000) break;
+  }
+  return m;
+}
 const isCandidate = (r, holdSet) => r.kind === "adjustment" || holdSet.has(String(r.location || "").toUpperCase()) || holdSet.has(String(r.to_location || "").toUpperCase());
 
 async function candidatePnsSince(supa, sinceIso, holdList) {
@@ -476,11 +486,21 @@ async function runLeased({ o, e, log, supa, t0, bail, state, sync }) {
     log(`field map: ${JSON.stringify(d.map)}${d.missing.length ? ` — not found: ${d.missing.join(", ")}` : ""}`);
   }
   const dateField = sync.fieldMap.date;
-  const touched = new Set();
-  let rowsWritten = 0, pages = 0;
+  // Every incremental run re-reads the last few days, so "was in the pull"
+  // is not "is new". `known` holds what is already stored for the window
+  // (id -> released); only a line that is new, or newly released, sends
+  // its part back through the flag pass.
+  const touched = new Set(), pulled = new Set();
+  let known = null;
+  let rowsWritten = 0, pages = 0, newLines = 0;
   const onPage = async (rows) => {
     rowsWritten += await upsertRows(supa, rows, log);
-    for (const r of rows) if (r.tran_date >= sync.flagSince && isCandidate(r, holdSet)) touched.add(r.pn);
+    for (const r of rows) {
+      if (known && known.has(r.id) && known.get(r.id) === r.released) continue;
+      newLines++;
+      pulled.add(r.pn);
+      if (r.tran_date >= sync.flagSince && isCandidate(r, holdSet)) touched.add(r.pn);
+    }
   };
   const pageSize = Math.max(1, Math.min(1000, Number(o.pageSize || e.INV_WATCH_PAGE_SIZE) || PAGE_SIZE));
   const pull = async (fromIso, toIso, startSkip) => {
@@ -515,27 +535,47 @@ async function runLeased({ o, e, log, supa, t0, bail, state, sync }) {
       sync.backfillDone = true; backfillJustFinished = true;
     } else {
       const deep = sync.lastDeepDay !== todayIso;
-      const r = await pull(addDaysIso(todayIso, deep ? -45 : -3), tomorrow);
+      const fromIso = addDaysIso(todayIso, deep ? -45 : -3);
+      known = await knownLines(supa, fromIso);
+      const r = await pull(fromIso, tomorrow);
       if (!r.ok) { await saveSyncState(supa, sync); return bail("incremental", r.error); }
       if (deep) sync.lastDeepDay = todayIso;
     }
 
-    // Flag pass: new candidates first, then parts with open flags.
-    let pns = backfillJustFinished ? await candidatePnsSince(supa, sync.flagSince, cfg.holdLocations) : touched;
+    // Flag pass. A QUEUE, not a one-shot list: parts waiting to be looked
+    // at are kept in state (pendingPns) until they have been, so a first
+    // load with more candidates than one run can handle loses none of
+    // them (566 candidates against a 400-part run on the first live load,
+    // 12/14/2026). New candidates go on the queue; parts with an open flag
+    // are refreshed only when something of theirs was pulled this run.
+    // A rescan (asked for through inv-watch-write op "rescan", e.g. after
+    // changing thresholds or hold locations) re-queues every candidate
+    // part in the flag window, exactly like the end of the first load.
+    const rescan = !!(state.config && state.config.rescanRequested);
+    const fresh = (backfillJustFinished || rescan) ? new Set([...(await candidatePnsSince(supa, sync.flagSince, cfg.holdLocations)), ...touched]) : touched;
+    if (rescan) {
+      const { error: rErr } = await supa.from("inv_watch_state").upsert({ key: "config", data: Object.assign({}, state.config, { rescanRequested: false }), updated_at: new Date().toISOString() });
+      if (rErr) log(`could not clear the rescan request: ${rErr.message}`);
+    }
+    const queue = [...new Set([...(Array.isArray(sync.pendingPns) ? sync.pendingPns : []), ...fresh])];
     const { data: openRows, error: openErr } = await supa.from("inv_watch_flags").select("pn").neq("status", "closed");
     if (openErr) throw new Error(`inv_watch_flags read failed: ${openErr.message}`);
-    const ordered = [...new Set([...pns, ...(openRows || []).map(r => r.pn)])].slice(0, MAX_PNS_PER_RUN);
+    const refresh = [...new Set((openRows || []).map(r => r.pn))].filter(pn => (backfillJustFinished || rescan || pulled.has(pn)) && !queue.includes(pn));
+    const ordered = [...queue, ...refresh].slice(0, MAX_PNS_PER_RUN);
     const fp = await flagPass({ supa, pns: ordered, cfg, flagSince: sync.flagSince, deadlineAt: o.deadlineAt, log });
+    const doneSet = new Set(ordered.slice(0, fp.parts));
+    sync.pendingPns = queue.filter(pn => !doneSet.has(pn));
+    fp.waiting = sync.pendingPns.length;
 
     sync.lastRunAt = new Date().toISOString();
-    sync.lastRun = { mode, rowsWritten, pages, flags: fp, ms: Date.now() - t0 };
+    sync.lastRun = { mode, rowsWritten, newLines, pages, flags: fp, ms: Date.now() - t0 };
     await saveSyncState(supa, sync);
-    if (rowsWritten > 0 && (fp.inserted > 0 || mode === "backfill")) {
+    if (fp.inserted > 0 || fp.closed > 0 || mode === "backfill") {
       const auditId = `audit_inv_watch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const { error: aErr } = await supa.from("audit").upsert([{ id: auditId, data: { id: auditId, ts: new Date().toISOString(), type: "inv-watch-sync", msg: `Adjustment & hold watch (${mode}): ${rowsWritten} transaction lines, ${fp.inserted} new flags, ${fp.closed} closed`, detail: sync.lastRun } }]);
       if (aErr) log(`AUDIT WRITE FAILED: ${aErr.message}`);
     }
-    await _beat(supa, HB, `${mode}: ${rowsWritten} lines, ${fp.inserted} new flags, ${fp.closed} closed`, log);
+    await _beat(supa, HB, `${mode}: ${mode === "backfill" ? rowsWritten : newLines} ${mode === "backfill" ? "lines" : "new lines"}, ${fp.inserted} new flags, ${fp.closed} closed${fp.waiting ? `, ${fp.waiting} parts still to look at` : ""}`, log);
     return { ok: true, mode, rowsWritten, pages, flags: fp };
   } catch (err) {
     try { await saveSyncState(supa, sync); } catch (_) {}

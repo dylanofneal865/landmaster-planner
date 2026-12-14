@@ -263,6 +263,33 @@ test("finished units and parts the planner does not buy are not flagged", async 
   assert.equal(supa.T("inv_transactions").size, feed.rows.length, "their lines are still stored");
 });
 
+test("more candidate parts than one run can look at: the rest wait in a queue and none are lost", async () => {
+  const supa = mockSupa();
+  const feed = { rows: [] };
+  const N = 430;                                   // one run handles 400
+  for (let i = 0; i < N; i++) {
+    const pn = "Q" + String(i).padStart(4, "0");
+    supa.T("parts").set(pn, { pn, data: { itemType: "base_bom", cost: 10 } });
+    feed.rows.push(feedRow({ RefNbr: "WIA9" + String(i).padStart(7, "0"), DocType: "Adjustment", TranType: "Adjustment", Date: iso(-3), Part: pn, Location: "LM0101", Qty: "25", Direction: "1" }));
+  }
+  let r = await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) });
+  assert.equal(r.mode, "backfill");
+  assert.equal(supa.T("inv_watch_flags").size, 400);
+  assert.equal(supa.T("inv_watch_state").get("sync").data.pendingPns.length, 30);
+  assert.match(supa.T("sync_heartbeats").get("inv-watch-sync").note, /30 parts still to look at/);
+  r = await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) });
+  assert.equal(r.mode, "incremental");
+  assert.equal(supa.T("inv_watch_flags").size, N, "the 30 that waited are flagged on the next run");
+  assert.equal(supa.T("inv_watch_state").get("sync").data.pendingPns.length, 0);
+  // Rescan: delete some flags (as if they had never been looked at) and ask for another pass.
+  for (let i = 0; i < 5; i++) supa.T("inv_watch_flags").delete(`WIA9${String(i).padStart(7, "0")}::Q${String(i).padStart(4, "0")}::ADJ`);
+  assert.equal((await Write._applyOp(supa, { op: "rescan" }, {})).queued, true);
+  await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) });
+  await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) });
+  assert.equal(supa.T("inv_watch_flags").size, N);
+  assert.equal(supa.T("inv_watch_state").get("config").data.rescanRequested, false);
+});
+
 test("one run at a time: a second start while a run holds the lease pulls nothing", async () => {
   const supa = mockSupa();
   const feed = { rows: baseFeed() };

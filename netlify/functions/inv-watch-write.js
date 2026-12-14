@@ -19,6 +19,7 @@
 //   { op: "close",    key, by, noFixNeeded? }      needs reason; needs fix or noFixNeeded
 //   { op: "reopen",   key, by }
 //   { op: "setConfig", config: { holdLocations?, minUnits?, minUsd?, flagLookbackDays?, historyComplete?, historyStart? } }
+//   { op: "rescan" }                               look at every candidate part in the flag window again on the next run
 //   { op: "runNow", by }                           turn the sync on (first time) and start a run now
 //
 // Writes ONLY inv_watch_flags and inv_watch_state. Never Acumatica.
@@ -93,6 +94,13 @@ async function applyOp(supa, w, ctx) {
       const { error: uErr } = await supa.from("inv_watch_state").upsert({ key: "config", data: next, updated_at: now });
       if (uErr) return { ok: false, error: uErr.message };
       return { ok: true, op, config: next };
+    }
+    if (op === "rescan") {
+      const { data: row, error } = await supa.from("inv_watch_state").select("data").eq("key", "config").maybeSingle();
+      if (error) return { ok: false, error: error.message };
+      const { error: uErr } = await supa.from("inv_watch_state").upsert({ key: "config", data: Object.assign({}, (row && row.data) || {}, { rescanRequested: true }), updated_at: now });
+      if (uErr) return { ok: false, error: uErr.message };
+      return { ok: true, op, queued: true };
     }
     if (op === "runNow") {
       const origin = ctx.origin;
