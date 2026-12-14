@@ -64,7 +64,7 @@ async function _iwLoad() {
     const since = new Date(Date.now() - 30 * 86400000).toISOString();
     const [open, closed, hb, st] = await Promise.all([
       _supa.from("inv_watch_flags").select("*").neq("status", "closed").order("tran_date", { ascending: false }).limit(2000),
-      _supa.from("inv_watch_flags").select("*").eq("status", "closed").gte("closed_at", since).order("closed_at", { ascending: false }).limit(500),
+      _supa.from("inv_watch_flags").select("*").eq("status", "closed").neq("closed_how", "withdrawn").gte("closed_at", since).order("closed_at", { ascending: false }).limit(500),
       _supa.from("sync_heartbeats").select("name, last_ok, note").eq("name", "inv-watch-sync").maybeSingle(),
       _supa.from("inv_watch_state").select("key, data"),
     ]);

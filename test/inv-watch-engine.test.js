@@ -154,6 +154,20 @@ test("unbacked stock keyed at one rack is not blamed on a hold move from another
   assert.equal(b.verdict, "NEVER THERE"); assert.equal(b.split.unbacked, 132);
 });
 
+test("with history missing, unbacked stock is not wiped when a rack's loaded balance runs below it", () => {
+  // Opening stock before the ledger starts is unknown, so the line's balance here is understated.
+  const pn = "P23";
+  const L = [
+    adj(pn, "CIA1", "2026-04-30", 20, "LM0407"), ...move2(pn, "WIR1", "2026-05-02", 20, "LM0407", "RMSTOR-LM"),
+    backflush(pn, "WIN1", "2026-08-20", 60),                                   // more used than the loaded history received
+    ...move2(pn, "WIR2", "2026-11-02", 15, "RMSTOR-LM", "INVHOLD"),
+  ];
+  const open = run(L, "WIR2::P23::HOLD", { historyComplete: false, historyStart: "2026-01-01" });
+  assert.equal(open.verdict, "NEVER THERE"); assert.equal(open.split.unbacked, 15); assert.equal(open.confidence, "low");
+  // With full history the same lines mean the unbacked stock was consumed on paper.
+  assert.equal(run(L, "WIR2::P23::HOLD", { historyComplete: true }).verdict, "SHOULD BE HERE");
+});
+
 test("a hold-to-hold move (LMHOLD -> INVHOLD) is not a trigger and does not count as leaving hold", () => {
   const pn = "P22";
   const L = [

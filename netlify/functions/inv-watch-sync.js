@@ -242,8 +242,22 @@ function planFlags({ pn, lines, existing, cfg, flagSince, partCost, nowIso, elig
     if (!old) inserts.push(Object.assign({ key: t.key, status: "open" }, core));
     else updates.push({ key: t.key, patch: core });
   }
+  // WITHDRAW. A flag nobody has acted on, whose trigger is gone (the
+  // document was reversed, or the rules no longer call it a trigger) or
+  // now reads as quiet or below the threshold, is closed as "withdrawn".
+  // A flag someone has emailed or answered is never withdrawn.
+  const withdrawn = new Set();
+  for (const f of (existing || [])) {
+    if (f.status !== "open" || f.emailed_at || String(f.reason || "").trim()) continue;
+    const now = seen.get(f.key);
+    if (now && !now.quiet && Engine.isMaterial(now, cfg) && eligible !== false) continue;
+    withdrawn.add(f.key);
+    const i = updates.findIndex(u => u.key === f.key);
+    if (i >= 0) updates.splice(i, 1);
+    updates.push({ key: f.key, patch: { status: "closed", closed_at: nowIso, closed_by: "sync", closed_how: "withdrawn", updated_at: nowIso } });
+  }
   // Fixed / activity for everything still open on this part.
-  const open = (existing || []).filter(f => f.status !== "closed").map(f => Object.assign({}, f, seen.get(f.key) || {}, { status: f.status, reason: f.reason, fixed_at: f.fixed_at }))
+  const open = (existing || []).filter(f => f.status !== "closed" && !withdrawn.has(f.key)).map(f => Object.assign({}, f, seen.get(f.key) || {}, { status: f.status, reason: f.reason, fixed_at: f.fixed_at }))
     .concat(inserts.map(f => Object.assign({ reason: null, fixed_at: null }, f)));
   for (const f of open) {
     const fx = Engine.checkFixed(f, lines, cfg);

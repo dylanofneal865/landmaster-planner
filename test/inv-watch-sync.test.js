@@ -312,6 +312,21 @@ test("one run at a time: a second start while a run holds the lease pulls nothin
   assert.equal(supa2.T("inv_watch_state").get("sync").data.leaseUntil, null);
 });
 
+test("an untouched flag whose trigger is gone is withdrawn; one somebody acted on is kept", async () => {
+  const supa = mockSupa();
+  const feed = { rows: baseFeed() };
+  await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) });
+  const flags = supa.T("inv_watch_flags");
+  // Two flags left behind by an older rule set: neither document is a trigger any more.
+  flags.set("OLD1::D::HOLD", { key: "OLD1::D::HOLD", pn: "D", type: "HOLD_IN", ref_nbr: "OLD1", tran_date: iso(-4), qty: 30, status: "open" });
+  flags.set("OLD2::D::HOLD", { key: "OLD2::D::HOLD", pn: "D", type: "HOLD_IN", ref_nbr: "OLD2", tran_date: iso(-4), qty: 30, status: "emailed", emailed_at: new Date().toISOString() });
+  await Write._applyOp(supa, { op: "rescan" }, {});
+  await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) });
+  assert.equal(flags.get("OLD1::D::HOLD").status, "closed"); assert.equal(flags.get("OLD1::D::HOLD").closed_how, "withdrawn");
+  assert.equal(flags.get("OLD2::D::HOLD").status, "emailed", "someone already emailed inventory about it: kept");
+  assert.equal(flags.get("WIR000040984::D::HOLD").status, "open", "real flags on the same part are untouched");
+});
+
 test("a closed flag is never reopened or rewritten by the sync", async () => {
   const supa = mockSupa();
   const feed = { rows: baseFeed() };
