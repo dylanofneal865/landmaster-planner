@@ -58,6 +58,8 @@ function mockSupa() {
     return b;
   }
   T("inv_watch_state").set("config", { key: "config", data: { enabled: true } });   // tests run with the sync switched on
+  for (const pn of ["A", "B", "C", "D", "E", "Z"]) T("parts").set(pn, { pn, data: { itemType: "base_bom", cost: 10 } });
+  T("parts").set("FG1", { pn: "FG1", data: { itemType: "do_not_order", cost: 9000 } });
   return { from, tables, T };
 }
 
@@ -65,7 +67,7 @@ function mockSupa() {
 const iso = (n) => { const d = new Date(); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
 function feedRow(o) {
   return Object.assign({ RefNbr: "", Line: "1", DocType: "Issue", TranType: "III", Date: iso(0), Part: "P", Warehouse: "WHI900", Location: "RMSTOR-LM", ToLocation: null,
-    Qty: "1.000000", Direction: "-1", UnitCost: "10.0000", Cost: "10.0000", ReasonCode: null, LineDesc: null, POReceipt: null, Released: "true", SourceModule: "IN", PIRef: null,
+    Qty: "1.000000", Direction: "-1", UnitCost: "10.0000", Cost: "10.0000", ReasonCode: null, LineDesc: null, DocDesc: null, POReceipt: null, Released: "true", SourceModule: "IN", PIRef: null,
     CreatedBy: "someone", CreatedOn: iso(0) + "T14:03:22.137" }, o);
 }
 function toXml(rows) {
@@ -97,7 +99,7 @@ function baseFeed() {
   return [
     // A: phantom adjust-in 10 days ago, then moved to hold 2 days ago (out-line + in-line).
     rc("A", "RC000000001", iso(-90), 200),
-    feedRow({ RefNbr: "WIA00000010", DocType: "Adjustment", TranType: "ADJ", Date: iso(-10), Part: "A", Location: "LM0301", Qty: "132", Direction: "1", ReasonCode: "INADJUST", LineDesc: "bolt & nut <kit>" }),
+    feedRow({ RefNbr: "WIA00000010", DocType: "Adjustment", TranType: "ADJ", Date: iso(-10), Part: "A", Location: "LM0301", Qty: "132", Direction: "1", ReasonCode: "INADJUST", LineDesc: "WDMT, OH B PILLAR", DocDesc: "bolt & nut <kit>" }),
     feedRow({ RefNbr: "WIR000000020", Line: "1", DocType: "Transfer", TranType: "TRX", Date: iso(-2), Part: "A", Location: "LM0301", ToLocation: "INVHOLD", Qty: "132", Direction: "-1" }),
     feedRow({ RefNbr: "WIR000000020", Line: "2", DocType: "Transfer", TranType: "TRX", Date: iso(-2), Part: "A", Location: "INVHOLD", Qty: "132", Direction: "1" }),
     // B: old adjust-in, outside the 30-day flag window -> evidence only.
@@ -236,6 +238,31 @@ test("a feed that never answers ends the run with a note, not silently", async (
   assert.ok(supa.T("inv_watch_state").get("sync").data.backfillNext, "cursor saved so the next tick retries the same page");
 });
 
+test("live-feed sign convention: an adjust-out arrives as negative Qty with Direction +1", async () => {
+  const p = I.parseEntry(I.splitEntries(toXml([feedRow({ RefNbr: "WIA00002289", DocType: "Adjustment", TranType: "Adjustment", Qty: "-1.000000", Direction: "1", UnitCost: "9462.4200", Cost: "-9462.4200", DocDesc: "Remove duplicate return" })]))[0]);
+  const row = I.normalizeRow(p.fields, I.detectFieldMap(Object.keys(p.fields)).map);
+  assert.equal(row.qty, 1); assert.equal(row.direction, -1); assert.equal(row.ext_cost, 9462.42); assert.equal(row.kind, "adjustment");
+  // The ordinary forms are unchanged.
+  const iss = I.normalizeRow(I.parseEntry(I.splitEntries(toXml([feedRow({ RefNbr: "WIN1", Qty: "6", Direction: "-1" })]))[0]).fields, I.detectFieldMap(Object.keys(p.fields)).map);
+  assert.equal(iss.qty, 6); assert.equal(iss.direction, -1);
+  const adjIn = I.normalizeRow(I.parseEntry(I.splitEntries(toXml([feedRow({ RefNbr: "WIA1", DocType: "Adjustment", Qty: "20", Direction: "1" })]))[0]).fields, I.detectFieldMap(Object.keys(p.fields)).map);
+  assert.equal(adjIn.qty, 20); assert.equal(adjIn.direction, 1);
+  // Released blank falls back to the document status.
+  const st = I.normalizeRow(I.parseEntry(I.splitEntries(toXml([feedRow({ RefNbr: "WIA2", Released: null, Status: "Balanced" })]))[0]).fields, I.detectFieldMap(Object.keys(p.fields).concat(["Status"])).map);
+  assert.equal(st.released, false);
+});
+
+test("finished units and parts the planner does not buy are not flagged", async () => {
+  const supa = mockSupa();
+  const feed = { rows: baseFeed() };
+  feed.rows.push(feedRow({ RefNbr: "WIA00002305", DocType: "Adjustment", TranType: "Adjustment", Date: iso(-1), Part: "FG1", Location: "FGSTOR-LM", Qty: "1", Direction: "1", UnitCost: "12496.90", Cost: "12496.90", DocDesc: "adjusted back in" }));
+  feed.rows.push(feedRow({ RefNbr: "WIA00002306", DocType: "Adjustment", TranType: "Adjustment", Date: iso(-1), Part: "NOTINPLANNER", Location: "LM0101", Qty: "50", Direction: "1" }));
+  const r = await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) });
+  assert.equal(r.flags.skipped, 2);
+  assert.deepEqual([...supa.T("inv_watch_flags").keys()].sort(), ["WIA00000010::A::ADJ", "WIR000000020::A::HOLD", "WIR000040984::D::HOLD"]);
+  assert.equal(supa.T("inv_transactions").size, feed.rows.length, "their lines are still stored");
+});
+
 test("a closed flag is never reopened or rewritten by the sync", async () => {
   const supa = mockSupa();
   const feed = { rows: baseFeed() };
@@ -309,4 +336,5 @@ test("setConfig keeps only known keys", async () => {
   const supa = mockSupa();
   const r = await Write._applyOp(supa, { op: "setConfig", config: { holdLocations: "invhold, lmhold ,qchold", minUnits: 10, evil: 1, historyComplete: 1 } }, {});
   assert.deepEqual(r.config, { enabled: true, holdLocations: ["INVHOLD", "LMHOLD", "QCHOLD"], minUnits: 10, historyComplete: true });
+  assert.deepEqual((await Write._applyOp(supa, { op: "setConfig", config: { flagItemTypes: "Base_BOM, service" } }, {})).config.flagItemTypes, ["base_bom", "service"]);
 });

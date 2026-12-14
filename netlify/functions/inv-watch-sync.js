@@ -48,6 +48,7 @@
 //   INV_WATCH_HOLD_LOCATIONS        default "INVHOLD,LMHOLD"
 //   INV_WATCH_FLAG_LOOKBACK_DAYS    default 30 (older adjustments are evidence, not flags)
 //   INV_WATCH_MIN_UNITS / _MIN_USD  default 5 / 50
+//   INV_WATCH_FLAG_ITEM_TYPES       default base_bom,options,service,kit (planner item types that get flags)
 //   INV_WATCH_PAGE_SIZE             default 1000 (lower it if the GI answers slowly)
 //   FS_EDIT_TOKEN                   shared write token (hand-off + probe)
 
@@ -158,18 +159,24 @@ function normalizeRow(fields, map) {
   const g = (k) => (map[k] ? fields[map[k]] : null);
   const refNbr = toStr(g("refNbr")), lineNbr = toStr(g("lineNbr")), pn = toStr(g("pn")), date = toDateStr(g("date"));
   if (!refNbr || !lineNbr || !pn || !date) return null;
-  const dirRaw = toNum(g("direction"));
+  // SIGN. Stock effect = Direction x Qty, and BOTH can be negative: an
+  // adjustment that takes stock out comes through as Qty -5, Direction +1
+  // (seen on the live feed 12/14/2026), while an issue is Qty 5,
+  // Direction -1. Stored as qty >= 0 and direction = the sign of the effect.
+  const dirRaw = toNum(g("direction")), qtyRaw = toNum(g("qty"));
+  const effect = (dirRaw === 0 ? 1 : dirRaw) * qtyRaw;
+  const relRaw = toBool(g("released")), statusRaw = toStr(g("status"));
   const row = {
     id: [toStr(g("docType")) || "?", refNbr, lineNbr].map(s => String(s).replace(/::/g, "_")).join("::"),
     ref_nbr: refNbr, line_nbr: lineNbr, doc_type: toStr(g("docType")), tran_type: toStr(g("tranType")),
     tran_date: date, branch: toStr(g("branch")), pn,
     warehouse: toStr(g("warehouse")), location: toStr(g("location")),
     to_warehouse: toStr(g("toWarehouse")), to_location: toStr(g("toLocation")),
-    qty: Math.abs(toNum(g("qty"))), direction: dirRaw > 0 ? 1 : dirRaw < 0 ? -1 : 0,
-    uom: toStr(g("uom")), unit_cost: toNum(g("unitCost")), ext_cost: toNum(g("cost")),
+    qty: Math.abs(qtyRaw), direction: effect > 0 ? 1 : effect < 0 ? -1 : (dirRaw < 0 ? -1 : 1),
+    uom: toStr(g("uom")), unit_cost: Math.abs(toNum(g("unitCost"))), ext_cost: Math.abs(toNum(g("cost"))),
     reason_code: toStr(g("reasonCode")), line_desc: toStr(g("lineDesc")),
     po_receipt: toStr(g("poReceipt")), so_nbr: toStr(g("soNbr")), shipment_nbr: toStr(g("shipmentNbr")),
-    released: toBool(g("released")), status: toStr(g("status")),
+    released: relRaw != null ? relRaw : (statusRaw ? /^(r|released|completed)$/i.test(statusRaw) : null), status: statusRaw,
     source_module: toStr(g("sourceModule")), source_ref: toStr(g("sourceRef")),
     doc_desc: toStr(g("docDesc")), pi_ref: toStr(g("piRef")),
     created_by: toStr(g("createdBy")), created_on: toTs(g("createdOn")),
@@ -197,6 +204,10 @@ function configFromEnv(e, stateCfg) {
     historyStart: s.historyStart || e.INV_WATCH_HISTORY_START || "2026-01-01",
     historyComplete: s.historyComplete != null ? !!s.historyComplete : String(e.INV_WATCH_HISTORY_COMPLETE || "") === "1",
     flagLookbackDays: Number(s.flagLookbackDays ?? e.INV_WATCH_FLAG_LOOKBACK_DAYS ?? 30),
+    // Finished units and other do-not-order items are adjusted for sales and
+    // RMA paperwork, not stock accuracy. Flags open only for parts the
+    // planner buys or builds with.
+    flagItemTypes: s.flagItemTypes || list(e.INV_WATCH_FLAG_ITEM_TYPES, "base_bom,options,service,kit"),
   };
 }
 
@@ -206,7 +217,7 @@ function configFromEnv(e, stateCfg) {
 // for flags that already exist. Never changes status / reason / emailed
 // fields of an existing flag except to auto-close one that has BOTH a
 // reason and a fix.
-function planFlags({ pn, lines, existing, cfg, flagSince, partCost, nowIso }) {
+function planFlags({ pn, lines, existing, cfg, flagSince, partCost, nowIso, eligible }) {
   const inserts = [], updates = [];
   const byKey = new Map((existing || []).map(f => [f.key, f]));
   const triggers = Engine.findTriggers(lines, cfg);
@@ -218,6 +229,7 @@ function planFlags({ pn, lines, existing, cfg, flagSince, partCost, nowIso }) {
     const old = byKey.get(t.key);
     if (old && old.status === "closed") continue;
     if (!old) {
+      if (eligible === false) continue;
       if (String(t.tran_date) < String(flagSince)) continue;
       if (!Engine.isMaterial(t, cfg) || inv.quiet) continue;
     }
@@ -277,14 +289,14 @@ async function fetchPage(url, e, fetchImpl, timeoutMs) {
 
 // Pull one date window, page by page. onPage(rows) is awaited per page.
 // Returns { ok, rows, pages, form } or { ok:false, error }.
-async function pullWindow({ e, fromIso, toIso, dateField, form, map, onPage, deadlineAt, shouldStop, log, fetchImpl, top, startSkip, requestTimeoutMs }) {
+async function pullWindow({ e, fromIso, toIso, dateField, form, map, onPage, deadlineAt, shouldStop, log, fetchImpl, top, startSkip, requestTimeoutMs, maxPages }) {
   const base = giBaseUrl(e);
   const forms = form ? [form] : ["datetime", "datetimeoffset"];
   const size = top || PAGE_SIZE;
   let usedForm = null, total = 0, pages = 0, fieldMap = map || null, tagNames = null, types = {};
   // nextSkip on a stopped return = the first page NOT stored yet, so the
   // next run picks up at that page instead of redoing the window.
-  for (let skip = Math.max(0, Number(startSkip) || 0), page = 0; page < MAX_PAGES_PER_WINDOW; page++, skip += size) {
+  for (let skip = Math.max(0, Number(startSkip) || 0), page = 0; page < (maxPages || MAX_PAGES_PER_WINDOW); page++, skip += size) {
     if ((deadlineAt && Date.now() > deadlineAt) || (shouldStop && shouldStop())) return { ok: false, error: "deadline", rows: total, pages, form: usedForm, map: fieldMap, nextSkip: skip };
     let res = null, lastErr = "";
     for (const f of (usedForm ? [usedForm] : forms)) {
@@ -379,7 +391,7 @@ async function candidatePnsSince(supa, sinceIso, holdList) {
 
 async function flagPass({ supa, pns, cfg, flagSince, deadlineAt, log }) {
   const nowIso = new Date().toISOString();
-  let inserted = 0, updated = 0, closed = 0, done = 0;
+  let inserted = 0, updated = 0, closed = 0, done = 0, skipped = 0;
   for (const pn of pns) {
     if (deadlineAt && Date.now() > deadlineAt) break;
     const [lines, ex, part] = await Promise.all([
@@ -388,8 +400,12 @@ async function flagPass({ supa, pns, cfg, flagSince, deadlineAt, log }) {
       supa.from("parts").select("pn, data").eq("pn", pn).maybeSingle(),
     ]);
     if (ex.error) throw new Error(`inv_watch_flags read failed: ${ex.error.message}`);
-    const partCost = Number(part && part.data && part.data.data && part.data.data.cost) || 0;
-    const plan = planFlags({ pn, lines, existing: ex.data || [], cfg, flagSince, partCost, nowIso });
+    const pdata = (part && part.data && part.data.data) || null;
+    const partCost = Number(pdata && pdata.cost) || 0;
+    const types = (cfg.flagItemTypes || []).map(x => String(x).toLowerCase());
+    const eligible = !types.length || (!!pdata && types.includes(String(pdata.itemType || "").toLowerCase()));
+    if (!eligible) skipped++;
+    const plan = planFlags({ pn, lines, existing: ex.data || [], cfg, flagSince, partCost, nowIso, eligible });
     if (plan.inserts.length) {
       const { error } = await supa.from("inv_watch_flags").upsert(plan.inserts, { onConflict: "key", ignoreDuplicates: true });
       if (error) throw new Error(`inv_watch_flags insert failed: ${error.message}`);
@@ -402,8 +418,8 @@ async function flagPass({ supa, pns, cfg, flagSince, deadlineAt, log }) {
     }
     done++;
   }
-  log(`flag pass: ${done}/${pns.length} parts, ${inserted} new flags, ${updated} refreshed, ${closed} closed`);
-  return { parts: done, of: pns.length, inserted, updated, closed };
+  log(`flag pass: ${done}/${pns.length} parts (${skipped} not a planner buy/build part), ${inserted} new flags, ${updated} refreshed, ${closed} closed`);
+  return { parts: done, of: pns.length, inserted, updated, closed, skipped };
 }
 
 /* ---------------- the runner ---------------- */
@@ -512,11 +528,11 @@ async function runInvWatchSync(opts) {
 async function probe(e, fetchImpl) {
   const log = () => {};
   const todayIso = new Date().toISOString().slice(0, 10);
-  const got = [];
+  const got = [], raw = [];
   // The probe runs inside an ordinary function (about 10 s on some plans, 26 s at most), so each request gets 8 s.
   const disc = await discoverMap(e, fetchImpl, 8000);
   if (!disc.ok) return { ok: false, error: disc.error, columnsSeen: disc.tagNames || null };
-  const r = await pullWindow({ e, fromIso: addDaysIso(todayIso, -3), toIso: addDaysIso(todayIso, 1), dateField: disc.map.date, map: disc.map, onPage: async (rows) => { got.push(...rows); }, log, fetchImpl, top: 200, requestTimeoutMs: 12000 });
+  const r = await pullWindow({ e, fromIso: addDaysIso(todayIso, -3), toIso: addDaysIso(todayIso, 1), dateField: disc.map.date, map: disc.map, onPage: async (rows, parsed) => { got.push(...rows); for (const p of parsed) raw.push(p.fields); }, log, fetchImpl, top: 1000, requestTimeoutMs: 15000, maxPages: 1 });
   if (!r.ok) return { ok: false, error: r.error, columnsSeen: disc.tagNames };
   r.tagNames = disc.tagNames; r.types = disc.types;
   const cfg = configFromEnv(e, {});
@@ -532,7 +548,9 @@ async function probe(e, fetchImpl) {
     transfersSample: got.filter(x => x.kind === "transfer").slice(0, 6),
     adjustmentsSample: got.filter(x => x.kind === "adjustment").slice(0, 6),
     triggersInSample: triggers.slice(0, 20),
-    note: "Sample is the last 3 days, first 200 lines. Triggers here are found without history, so no verdicts.",
+    rawSigns: raw.filter(f => /adj/i.test(String(f[r.map.docType] || ""))).slice(0, 12).map(f => ({ ref: f[r.map.refNbr], qty: f[r.map.qty], direction: f[r.map.direction], cost: f[r.map.cost], docDesc: f[r.map.docDesc] || null })),
+    negativeQtyByDocType: raw.reduce((m, f) => { if (parseFloat(f[r.map.qty]) < 0) { const k = String(f[r.map.docType]); m[k] = (m[k] || 0) + 1; } return m; }, {}),
+    note: "Sample is the first 1000 lines of the last 3 days. Triggers here are found without history, so no verdicts.",
   };
 }
 

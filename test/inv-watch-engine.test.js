@@ -15,7 +15,7 @@ function line(pn, o) {
   return Object.assign({
     id: `X::${o.ref_nbr}::${seq}`, pn, line_nbr: String(seq), doc_type: "Issue", tran_type: "", qty: 0, direction: -1,
     unit_cost: 10, ext_cost: null, released: true, source_module: "IN", location: "RMSTOR-LM", to_location: "",
-    reason_code: "", line_desc: "", pi_ref: "", po_receipt: "", created_by: "someone", created_on: (o.tran_date || "2026-01-01") + "T12:00:00Z",
+    reason_code: "", line_desc: "", doc_desc: "", pi_ref: "", po_receipt: "", created_by: "someone", created_on: (o.tran_date || "2026-01-01") + "T12:00:00Z",
   }, o);
 }
 const poRc = (pn, ref, date, qty, loc = "RECEIVING") => line(pn, { ref_nbr: ref, po_receipt: ref, doc_type: "Receipt", source_module: "PO", tran_date: date, qty, direction: 1, location: loc });
@@ -178,6 +178,19 @@ test("count-backed adjust-in under max possible is quiet; count-backed adjust-ou
   assert.equal(r.verdict, "NEEDS A LOOK");
   assert.match(W.emailFor(r, { now: NOW }).body, /Count PI10 came up 25 short\. Can you let me know why\?/);
   assert.equal(W.checkFixed(r, L2, CFG).fixed, true, "already counted: it only needs a reason");
+});
+
+test("the reason is the document description; the default reason code and the item name are not one", () => {
+  const L = [poRc("P12", "RC1", "2026-08-01", 100),
+    adj("P12", "CIA7", "2026-10-01", -25, "LM0101", { pi_ref: "PI10", reason_code: "INADJUST", line_desc: "TIE WRAP, FIR TREE" }),
+    adj("P12", "WIA8", "2026-11-15", -6, "LM0101", { reason_code: "INADJUST", line_desc: "TIE WRAP, FIR TREE", doc_desc: "Scrapped, water damage" })];
+  const a = run(L, "CIA7::P12::ADJ");
+  assert.equal(a.evidence.paperworkMissing, true);
+  assert.equal(a.line_desc, "");
+  const b = run(L, "WIA8::P12::ADJ");
+  assert.equal(b.evidence.paperworkMissing, false);
+  assert.equal(b.line_desc, "Scrapped, water damage");
+  assert.ok(b.evidence.lines.some(x => x.includes('"Scrapped, water damage"')));
 });
 
 test("materiality: 5 units OR $50", () => {

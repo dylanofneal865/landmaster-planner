@@ -226,7 +226,7 @@ async function _iwLoadSummary() {
     const hold = (_iwCfg().holdLocations || InvWatch.DEFAULTS.holdLocations).map(s => String(s).toUpperCase());
     const since = new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
     const or = [`kind.eq.adjustment`, `location.in.(${hold.join(",")})`, `to_location.in.(${hold.join(",")})`].join(",");
-    const { data, error } = await _supa.from("inv_transactions").select("ref_nbr, pn, kind, qty, direction, ext_cost, unit_cost, location, to_location, reason_code, line_desc, created_by, tran_date, released").gte("tran_date", since).or(or).limit(5000);
+    const { data, error } = await _supa.from("inv_transactions").select("ref_nbr, pn, kind, qty, direction, ext_cost, unit_cost, location, to_location, reason_code, doc_desc, created_by, tran_date, released").gte("tran_date", since).or(or).limit(5000);
     if (error) throw error;
     const by = new Map();
     const row = (u) => { if (!by.has(u)) by.set(u, { user: u, adjIn: 0, adjInUsd: 0, adjOut: 0, adjOutUsd: 0, hold: 0, holdUsd: 0, noReason: 0, lines: 0 }); return by.get(u); };
@@ -238,7 +238,7 @@ async function _iwLoadSummary() {
       if (l.kind === "adjustment") {
         r.lines++;
         if (Number(l.direction) > 0) { r.adjIn++; r.adjInUsd += usd; } else { r.adjOut++; r.adjOutUsd += usd; }
-        if (!String(l.reason_code || "").trim() && !String(l.line_desc || "").trim()) r.noReason++;
+        if (!String(l.doc_desc || "").trim()) r.noReason++;
       } else if ((Number(l.direction) > 0 && hs.has(String(l.location || "").toUpperCase())) || (Number(l.direction) < 0 && hs.has(String(l.to_location || "").toUpperCase()) && !hs.has(String(l.location || "").toUpperCase()))) {
         r.hold++; r.holdUsd += usd;
       }
@@ -264,7 +264,7 @@ function _iwDraftSummary() {
   const rows = _iwRows(), n = _iwSummaryNumbers(rows), s = IW_STATE.summary || { users: [] };
   const lines = [InvWatch.greeting(new Date()), "", `Inventory adjustments and hold moves, last 7 days.`, "",
     `Flagged: ${n.opened}. Closed: ${n.closed}. Still open: ${n.stillOpen}, ${n.avg} days old on average. In hold with no fix yet: ${fmtMoney(n.holdUsd)}.`, ""];
-  for (const u of s.users) lines.push(`- ${u.user}: ${u.adjIn} adjusted in (${fmtMoney(u.adjInUsd)}), ${u.adjOut} adjusted out (${fmtMoney(u.adjOutUsd)}), ${u.hold} moved to hold (${fmtMoney(u.holdUsd)})${u.lines ? `, ${u.noReason} of ${u.lines} adjustments with no reason` : ""}`);
+  for (const u of s.users) lines.push(`- ${u.user}: ${u.adjIn} adjusted in (${fmtMoney(u.adjInUsd)}), ${u.adjOut} adjusted out (${fmtMoney(u.adjOutUsd)}), ${u.hold} moved to hold (${fmtMoney(u.holdUsd)})${u.lines ? `, ${u.noReason} of ${u.lines} adjustments with no description` : ""}`);
   if (n.repeats.length) lines.push("", `Parts flagged more than once: ${n.repeats.map(e => `${e[0]} (${e[1]})`).join(", ")}.`);
   lines.push("", "Thank you,");
   _openMailDraft(`Inventory adjustments and hold moves - week ending ${new Date().getMonth() + 1}/${new Date().getDate()}`, lines.join("\n"), { to: [], cc: [] });
@@ -301,7 +301,7 @@ function _iwOpen(key) {
     <div class="drawer-body">
       <div class="dr-section">What happened</div>
       <div>${_iwWhat(f)} on <span class="mono">${esc(f.ref_nbr)}</span>, ${esc(fmtDate(f.tran_date))}, by ${esc(f.created_by || "unknown")}. ${fmtMoney(f.value)}.</div>
-      <div class="dim tiny">Reason code: ${esc(f.reason_code || "none")} · Description: ${esc(f.line_desc || "none")} · Count ref: ${esc(f.pi_ref || "none")}</div>
+      <div class="dim tiny">Description on the document: ${f.line_desc ? "“" + esc(f.line_desc) + "”" : "none"} · Count ref: ${esc(f.pi_ref || "none")}</div>
       <div class="dr-section">The ask</div>
       <div class="bold">${esc(f.ask || "—")}</div>
       ${(e.whereToLook || []).length ? `<div class="tiny" style="margin-top:4px">Where to look: ${e.whereToLook.map(l => `<span class="mono">${esc(l)}</span>`).join(", ")}</div>` : ""}
@@ -445,7 +445,7 @@ function renderInvWatch() {
       <div class="dr-section" style="margin-top:18px;cursor:pointer" onclick="_iwToggleSummary()">${IW_STATE.summaryOpen ? "▾" : "▸"} Last 7 days by person</div>
       ${!IW_STATE.summaryOpen ? "" : (!sm ? `<div class="dim tiny">Loading…</div>` : sm.error ? `<div class="dim tiny">Could not load: ${esc(sm.error)}</div>` : `
         <div class="tiny" style="margin:4px 0 8px">Flagged ${n.opened} · closed ${n.closed} · still open ${n.stillOpen} (${n.avg} days old on average)${n.repeats.length ? ` · repeat parts: ${n.repeats.map(e => `${esc(e[0])} (${e[1]})`).join(", ")}` : ""}</div>
-        ${sm.users.length === 0 ? `<div class="dim tiny">No adjustments or hold moves since ${esc(sm.since)}.</div>` : `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Who</th><th class="right">Adj in</th><th class="right">$ in</th><th class="right">Adj out</th><th class="right">$ out</th><th class="right">To hold</th><th class="right">$ hold</th><th class="right">No reason</th></tr></thead><tbody>
+        ${sm.users.length === 0 ? `<div class="dim tiny">No adjustments or hold moves since ${esc(sm.since)}.</div>` : `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Who</th><th class="right">Adj in</th><th class="right">$ in</th><th class="right">Adj out</th><th class="right">$ out</th><th class="right">To hold</th><th class="right">$ hold</th><th class="right" title="Adjustments with no description on the document">No description</th></tr></thead><tbody>
           ${sm.users.map(u => `<tr><td>${esc(u.user)}</td><td class="right num">${u.adjIn}</td><td class="right num">${fmtMoney(u.adjInUsd)}</td><td class="right num">${u.adjOut}</td><td class="right num">${fmtMoney(u.adjOutUsd)}</td><td class="right num">${u.hold}</td><td class="right num">${fmtMoney(u.holdUsd)}</td><td class="right num ${u.noReason ? "text-warn" : ""}">${u.lines ? `${u.noReason} of ${u.lines}` : "—"}</td></tr>`).join("")}
         </tbody></table></div>`}
         <div class="row gap-sm" style="margin-top:8px"><button class="btn" onclick="_iwDraftSummary()">Draft weekly summary</button></div>`)}
