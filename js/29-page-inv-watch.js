@@ -441,7 +441,7 @@ function renderInvWatch() {
         : `<div class="tbl-wrap"><table class="tbl iw-table"><thead><tr>
             <th>Part</th><th>What happened</th><th>Verdict and ask</th><th class="right" title="Planner available ÷ daily use">Cover (days)</th><th>Status</th><th class="right">Open (days)</th><th></th>
           </tr></thead><tbody>${body}</tbody></table></div>
-          <div class="dim tiny" style="margin-top:6px">${visible.length} shown. Sorted by days of cover, then dollars. Flagged at ${cfg.minUnits ?? InvWatch.DEFAULTS.minUnits}+ units or $${cfg.minUsd ?? InvWatch.DEFAULTS.minUsd}+. Hold locations: ${esc((cfg.holdLocations || InvWatch.DEFAULTS.holdLocations).join(", "))}. This page never writes on-hand.</div>`}
+          <div class="dim tiny" style="margin-top:6px">${visible.length} shown. Sorted by days of cover, then dollars. Flagged at $${cfg.minUsd ?? InvWatch.DEFAULTS.minUsd} and up. Hold locations: ${esc((cfg.holdLocations || InvWatch.DEFAULTS.holdLocations).join(", "))}. This page never writes on-hand.</div>`}
       <div class="dr-section" style="margin-top:18px;cursor:pointer" onclick="_iwToggleSummary()">${IW_STATE.summaryOpen ? "▾" : "▸"} Last 7 days by person</div>
       ${!IW_STATE.summaryOpen ? "" : (!sm ? `<div class="dim tiny">Loading…</div>` : sm.error ? `<div class="dim tiny">Could not load: ${esc(sm.error)}</div>` : `
         <div class="tiny" style="margin:4px 0 8px">Flagged ${n.opened} · closed ${n.closed} · still open ${n.stillOpen} (${n.avg} days old on average)${n.repeats.length ? ` · repeat parts: ${n.repeats.map(e => `${esc(e[0])} (${e[1]})`).join(", ")}` : ""}</div>

@@ -66,6 +66,11 @@ function mockSupa() {
 /* ---------- fake Acumatica feed ---------- */
 const iso = (n) => { const d = new Date(); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
 function feedRow(o) {
+  const r = _feedRow(o);
+  if (!("Cost" in (o || {}))) r.Cost = (Math.abs(parseFloat(r.Qty)) * parseFloat(r.UnitCost)).toFixed(4);   // the feed's Cost is the extended cost
+  return r;
+}
+function _feedRow(o) {
   return Object.assign({ RefNbr: "", Line: "1", DocType: "Issue", TranType: "III", Date: iso(0), Part: "P", Warehouse: "WHI900", Location: "RMSTOR-LM", ToLocation: null,
     Qty: "1.000000", Direction: "-1", UnitCost: "10.0000", Cost: "10.0000", ReasonCode: null, LineDesc: null, DocDesc: null, POReceipt: null, Released: "true", SourceModule: "IN", PIRef: null,
     CreatedBy: "someone", CreatedOn: iso(0) + "T14:03:22.137" }, o);

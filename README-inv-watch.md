@@ -46,7 +46,7 @@ Run from the deploy preview before merging.
 
 - **Feed:** every column mapped. Transfers come as two lines (out-line with To Location, in-line at the destination). Adjust-outs come as negative Qty with Direction +1. The reason for an adjustment is the document description; the reason code is always INADJUST.
 - **Load:** 356,365 lines from 1/1/2026 in two runs.
-- **Flags:** 275 open for 11/14 to 12/14 on parts the planner buys or builds with.
+- **Flags:** 275 open for 11/14 to 12/14 on parts the planner buys or builds with; 249 once flags under $50 are dropped (cheap hardware was crowding the top).
 
 Checked against the manual digs by running the engine over each part's real lines:
 

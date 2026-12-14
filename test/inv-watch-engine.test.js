@@ -257,10 +257,12 @@ test("the reason is the document description; the default reason code and the it
   assert.ok(b.evidence.lines.some(x => x.includes('"Scrapped, water damage"')));
 });
 
-test("materiality: 5 units OR $50", () => {
-  assert.equal(W.isMaterial({ qty: 5, value: 1 }), true);
+test("materiality: $50 and up; units only decide when the cost is unknown", () => {
   assert.equal(W.isMaterial({ qty: 1, value: 50 }), true);
-  assert.equal(W.isMaterial({ qty: 4, value: 49.99 }), false);
+  assert.equal(W.isMaterial({ qty: 1, value: 758.45 }), true, "one engine");
+  assert.equal(W.isMaterial({ qty: 50, value: 6.38 }), false, "50 tie wraps");
+  assert.equal(W.isMaterial({ qty: 5, value: 0 }), true);
+  assert.equal(W.isMaterial({ qty: 4, value: 0 }), false);
 });
 
 test("unreleased and zero-qty lines never move the ledger", () => {
