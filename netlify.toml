@@ -132,3 +132,15 @@
 # size.
 [functions."acumatica-po-receipts-incremental"]
   schedule = "*/30 * * * *"
+
+# Adjustment & Hold Watch -- every 15 minutes. Pulls the "LM Planner
+# Inventory Transactions" GI into inv_transactions and keeps
+# inv_watch_flags current (every adjustment and every move into hold,
+# investigated). The pull does not fit a scheduled function's 30 s, so
+# the tick only hands off to inv-watch-sync-background (15-minute limit,
+# no stanza here on purpose) and returns. Read-only against Acumatica;
+# writes only its own three tables. Tables: sql/inv-watch.sql. Field
+# check before the first run: inv-watch-probe ("Check Acumatica feed" on the tab).
+# Delete this stanza to stop the sync without touching anything else.
+[functions."inv-watch-sync"]
+  schedule = "*/15 * * * *"

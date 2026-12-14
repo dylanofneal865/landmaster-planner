@@ -1,0 +1,273 @@
+// Run:  NODE_PATH=<dir with @supabase/supabase-js> node --test test/*.test.js
+//
+// Sync + writer tests for the Adjustment & Hold Watch, against an
+// in-memory Supabase and a fake Acumatica OData feed. Nothing here
+// touches a network.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const Sync = require("../netlify/functions/inv-watch-sync.js");
+const Write = require("../netlify/functions/inv-watch-write.js");
+const I = Sync._internals;
+
+/* ---------- in-memory Supabase ---------- */
+const PK = { inv_transactions: "id", inv_watch_flags: "key", inv_watch_state: "key", sync_heartbeats: "name", audit: "id", parts: "pn", frame_schedule: "fg_sku" };
+function mockSupa() {
+  const tables = {};
+  const T = (n) => (tables[n] = tables[n] || new Map());
+  function from(name) {
+    const q = { filters: [], orders: [], range: null, single: false, op: "select", payload: null, opts: null };
+    const b = {
+      select() { return b; },
+      eq(c, v) { q.filters.push(r => String(r[c]) === String(v)); return b; },
+      neq(c, v) { q.filters.push(r => String(r[c]) !== String(v)); return b; },
+      in(c, vs) { const s = new Set(vs.map(String)); q.filters.push(r => s.has(String(r[c]))); return b; },
+      gte(c, v) { q.filters.push(r => String(r[c]) >= String(v)); return b; },
+      or(expr) {
+        const parts = expr.match(/[a-z_]+\.(?:eq\.[^,]+|in\.\([^)]*\))/g) || [];
+        const preds = parts.map(p => {
+          let m = p.match(/^([a-z_]+)\.eq\.(.+)$/); if (m) return r => String(r[m[1]]) === m[2];
+          m = p.match(/^([a-z_]+)\.in\.\((.*)\)$/); const s = new Set(m[2].split(",")); return r => s.has(String(r[m[1]]));
+        });
+        q.filters.push(r => preds.some(f => f(r))); return b;
+      },
+      order(c, o) { q.orders.push([c, !o || o.ascending !== false]); return b; },
+      range(a, z) { q.range = [a, z]; return b; },
+      maybeSingle() { q.single = true; return b; },
+      upsert(rows, opts) { q.op = "upsert"; q.payload = Array.isArray(rows) ? rows : [rows]; q.opts = opts || {}; return b; },
+      update(patch) { q.op = "update"; q.payload = patch; return b; },
+      insert(rows) { q.op = "upsert"; q.payload = Array.isArray(rows) ? rows : [rows]; q.opts = {}; return b; },
+      then(res, rej) { return Promise.resolve(exec()).then(res, rej); },
+    };
+    function exec() {
+      const tbl = T(name), pk = PK[name];
+      if (q.op === "upsert") {
+        for (const r of q.payload) {
+          const id = r[pk];
+          if (tbl.has(id) && q.opts.ignoreDuplicates) continue;
+          tbl.set(id, Object.assign({}, tbl.get(id) || {}, JSON.parse(JSON.stringify(r))));
+        }
+        return { data: null, error: null };
+      }
+      let rows = [...tbl.values()].filter(r => q.filters.every(f => f(r)));
+      if (q.op === "update") { for (const r of rows) Object.assign(r, JSON.parse(JSON.stringify(q.payload))); return { data: rows, error: null }; }
+      for (const [c, asc] of q.orders.slice().reverse()) rows.sort((x, y) => (String(x[c]) < String(y[c]) ? -1 : String(x[c]) > String(y[c]) ? 1 : 0) * (asc ? 1 : -1));
+      if (q.range) rows = rows.slice(q.range[0], q.range[1] + 1);
+      rows = rows.map(r => JSON.parse(JSON.stringify(r)));
+      return q.single ? { data: rows[0] || null, error: null } : { data: rows, error: null };
+    }
+    return b;
+  }
+  T("inv_watch_state").set("config", { key: "config", data: { enabled: true } });   // tests run with the sync switched on
+  return { from, tables, T };
+}
+
+/* ---------- fake Acumatica feed ---------- */
+const iso = (n) => { const d = new Date(); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+function feedRow(o) {
+  return Object.assign({ RefNbr: "", Line: "1", DocType: "Issue", TranType: "III", Date: iso(0), Part: "P", Warehouse: "WHI900", Location: "RMSTOR-LM", ToLocation: null,
+    Qty: "1.000000", Direction: "-1", UnitCost: "10.0000", Cost: "10.0000", ReasonCode: null, LineDesc: null, POReceipt: null, Released: "true", SourceModule: "IN", PIRef: null,
+    CreatedBy: "someone", CreatedOn: iso(0) + "T14:03:22.137" }, o);
+}
+function toXml(rows) {
+  const enc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  return `<feed>` + rows.map(r => `<entry><content type="application/xml"><m:properties>` + Object.entries(r).map(([k, v]) => {
+    if (v === null) return `<d:${k} m:null="true" />`;
+    const type = k === "Date" ? ` m:type="Edm.DateTime"` : "";
+    return `<d:${k}${type}>${enc(k === "Date" ? v + "T00:00:00" : v)}</d:${k}>`;
+  }).join("") + `</m:properties></content></entry>`).join("") + `</feed>`;
+}
+function fakeFetch(rowsRef, stats) {
+  return async (url) => {
+    const u = new URL(url);
+    const filter = decodeURIComponent(u.searchParams.get("$filter") || "");
+    if (!filter) return { ok: true, status: 200, text: async () => toXml(rowsRef.rows.slice(0, +u.searchParams.get("$top") || 1)) };   // discovery row
+    const m = filter.match(/ge datetime'(\d{4}-\d{2}-\d{2})T.*lt datetime'(\d{4}-\d{2}-\d{2})T/);
+    if (!m) return { ok: false, status: 400, text: async () => "bad filter " + filter };
+    const top = +u.searchParams.get("$top"), skip = +u.searchParams.get("$skip");
+    const inWin = rowsRef.rows.filter(r => r.Date >= m[1] && r.Date < m[2]);
+    if (stats) stats.calls++;
+    return { ok: true, status: 200, text: async () => toXml(inWin.slice(skip, skip + top)) };
+  };
+}
+const ENV = { ACUMATICA_BASE_URL: "https://x.example", ACUMATICA_USERNAME: "u", ACUMATICA_PASSWORD: "p", INV_WATCH_HISTORY_START: iso(-100), INV_WATCH_HISTORY_COMPLETE: "1" };
+const quiet = () => {};
+
+function baseFeed() {
+  const rc = (pn, ref, d, q) => feedRow({ RefNbr: ref, DocType: "Receipt", TranType: "RCP", Date: d, Part: pn, Location: "RECEIVING", Qty: String(q), Direction: "1", POReceipt: ref, SourceModule: "PO" });
+  return [
+    // A: phantom adjust-in 10 days ago, then moved to hold 2 days ago (out-line + in-line).
+    rc("A", "RC000000001", iso(-90), 200),
+    feedRow({ RefNbr: "WIA00000010", DocType: "Adjustment", TranType: "ADJ", Date: iso(-10), Part: "A", Location: "LM0301", Qty: "132", Direction: "1", ReasonCode: "INADJUST", LineDesc: "bolt & nut <kit>" }),
+    feedRow({ RefNbr: "WIR000000020", Line: "1", DocType: "Transfer", TranType: "TRX", Date: iso(-2), Part: "A", Location: "LM0301", ToLocation: "INVHOLD", Qty: "132", Direction: "-1" }),
+    feedRow({ RefNbr: "WIR000000020", Line: "2", DocType: "Transfer", TranType: "TRX", Date: iso(-2), Part: "A", Location: "INVHOLD", Qty: "132", Direction: "1" }),
+    // B: old adjust-in, outside the 30-day flag window -> evidence only.
+    rc("B", "RC000000002", iso(-95), 50),
+    feedRow({ RefNbr: "WIA00000003", DocType: "Adjustment", TranType: "ADJ", Date: iso(-60), Part: "B", Location: "LM0101", Qty: "40", Direction: "1" }),
+    // C: tiny adjust-out, below materiality.
+    rc("C", "RC000000004", iso(-80), 500),
+    feedRow({ RefNbr: "WIA00000005", DocType: "Adjustment", TranType: "ADJ", Date: iso(-5), Part: "C", Location: "LM0102", Qty: "2", Direction: "-1", UnitCost: "1.00", Cost: "2.00" }),
+    // D: real stock moved to hold yesterday on a one-row transfer.
+    rc("D", "RC000006213", iso(-6), 170),
+    feedRow({ RefNbr: "WIR000040984", DocType: "Transfer", TranType: "TRX", Date: iso(-1), Part: "D", Location: "RMSTOR-LM", ToLocation: "INVHOLD", Qty: "172", Direction: "-1", CreatedBy: "JMyers" }),
+    // E: unreleased adjustment -- must not count.
+    feedRow({ RefNbr: "WIA00000099", DocType: "Adjustment", TranType: "ADJ", Date: iso(-1), Part: "E", Location: "LM0103", Qty: "500", Direction: "1", Released: "false" }),
+  ];
+}
+
+test("field map: finds the GI's own property names, refuses when a required one is missing", () => {
+  const p = I.parseEntry(I.splitEntries(toXml([feedRow({ RefNbr: "R1", LineDesc: "a & b <c>" })]))[0]);
+  assert.equal(p.fields.LineDesc, "a & b <c>");
+  assert.equal(p.fields.PIRef, null);
+  assert.equal(p.types.Date, "Edm.DateTime");
+  const d = I.detectFieldMap(Object.keys(p.fields));
+  assert.equal(d.map.pn, "Part"); assert.equal(d.map.lineNbr, "Line"); assert.equal(d.map.piRef, "PIRef");
+  assert.deepEqual(d.missingRequired, []);
+  assert.deepEqual(I.detectFieldMap(["RefNbr", "Line", "Date", "Part"]).missingRequired, ["docType", "qty", "direction"]);
+  const row = I.normalizeRow(p.fields, d.map);
+  assert.equal(row.id, "Issue::R1::1");
+  assert.equal(row.created_on, iso(0) + "T14:03:22.137Z");
+  assert.equal(row.released, true);
+});
+
+test("backfill resumes after a deadline, then flags only what is new, material and not quiet", async () => {
+  const supa = mockSupa();
+  const feed = { rows: baseFeed() };
+  // Run 1: deadline already passed -> nothing pulled, cursor saved, no flags.
+  let r = await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed), deadlineAt: Date.now() - 1 });
+  assert.equal(r.ok, true); assert.equal(r.partial, true);
+  assert.equal(supa.T("inv_watch_flags").size, 0);
+  assert.equal(supa.T("inv_watch_state").get("sync").data.backfillDone, undefined);
+  // Run 2: completes.
+  r = await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.mode, "backfill");
+  assert.equal(supa.T("inv_transactions").size, feed.rows.length);
+  const st = supa.T("inv_watch_state").get("sync").data;
+  assert.equal(st.backfillDone, true); assert.equal(st.filterForm, "datetime"); assert.equal(st.fieldMap.pn, "Part");
+  const flags = supa.T("inv_watch_flags");
+  assert.deepEqual([...flags.keys()].sort(), ["WIA00000010::A::ADJ", "WIR000000020::A::HOLD", "WIR000040984::D::HOLD"]);
+  const a = flags.get("WIA00000010::A::ADJ");
+  assert.equal(a.verdict, "NEVER THERE"); assert.equal(a.status, "open"); assert.equal(a.qty, 132); assert.equal(a.line_desc, "bolt & nut <kit>");
+  const h = flags.get("WIR000000020::A::HOLD");
+  assert.equal(h.qty, 132, "out-line + in-line counted once"); assert.equal(h.verdict, "NEVER THERE"); assert.equal(h.from_location, "LM0301");
+  const d = flags.get("WIR000040984::D::HOLD");
+  assert.equal(d.verdict, "SHOULD BE HERE"); assert.equal(d.created_by, "JMyers"); assert.equal(d.evidence.lastReceipt.ref, "RC000006213");
+  assert.equal(d.confidence, "high");
+  assert.match(supa.T("sync_heartbeats").get("inv-watch-sync").note, /backfill: 11 lines, 3 new flags/);
+  assert.equal([...supa.T("audit").values()].filter(x => x.data.type === "inv-watch-sync").length, 1);
+});
+
+test("incremental run: operator fields survive, a fix is seen, reason + fix closes the flag", async () => {
+  const supa = mockSupa();
+  const feed = { rows: baseFeed() };
+  await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) });
+  const flags = supa.T("inv_watch_flags");
+  // Operator emails D and records inventory's answer on it.
+  const ctx = { origin: null, token: "t" };
+  assert.equal((await Write._applyOp(supa, { op: "emailed", keys: ["WIR000040984::D::HOLD", "WIR000000020::A::HOLD"], by: "Dylan" }, ctx)).updated, 2);
+  assert.equal(flags.get("WIR000040984::D::HOLD").status, "emailed");
+  assert.equal((await Write._applyOp(supa, { op: "close", key: "WIR000040984::D::HOLD", by: "Dylan" }, ctx)).ok, false, "no reason, no close");
+  assert.equal((await Write._applyOp(supa, { op: "answer", key: "WIR000040984::D::HOLD", reason: "", by: "Dylan" }, ctx)).ok, false);
+  assert.equal((await Write._applyOp(supa, { op: "answer", key: "WIR000040984::D::HOLD", reason: "Moved for a QC check on the crimp", by: "Dylan" }, ctx)).status, "answered");
+  assert.match((await Write._applyOp(supa, { op: "close", key: "WIR000040984::D::HOLD", by: "Dylan" }, ctx)).error, /does not show the fix yet/);
+  // Nothing new in Acumatica: a second run changes nothing about status.
+  await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) });
+  assert.equal(flags.get("WIR000040984::D::HOLD").status, "answered");
+  assert.equal(flags.get("WIR000040984::D::HOLD").reason, "Moved for a QC check on the crimp");
+  assert.equal(flags.get("WIR000000020::A::HOLD").status, "emailed");
+  assert.equal(flags.get("WIR000000020::A::HOLD").fixed_at ?? null, null);
+  // Inventory moves the 172 back out of hold today.
+  feed.rows.push(feedRow({ RefNbr: "WIT000000777", DocType: "Transfer", TranType: "TRX", Date: iso(0), Part: "D", Location: "INVHOLD", ToLocation: "LM0101", Qty: "172", Direction: "-1" }));
+  const r = await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) });
+  assert.equal(r.mode, "incremental");
+  const d = flags.get("WIR000040984::D::HOLD");
+  assert.equal(d.status, "closed"); assert.equal(d.closed_how, "fixed"); assert.equal(d.closed_by, "sync");
+  assert.match(d.fixed_how, /172 left hold since/);
+  // A has no reason yet: adjusting the phantom 132 out of hold fixes it but does NOT close it.
+  feed.rows.push(feedRow({ RefNbr: "WIA00000200", DocType: "Adjustment", TranType: "ADJ", Date: iso(0), Part: "A", Location: "INVHOLD", Qty: "132", Direction: "-1" }));
+  await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) });
+  const a = flags.get("WIR000000020::A::HOLD");
+  assert.ok(a.fixed_at); assert.equal(a.status, "emailed", "fixed but still open: nobody has said why");
+  assert.equal(flags.has("WIA00000200::A::ADJ"), false, "the take-back is a correction, not a new flag");
+  assert.ok(flags.get("WIA00000010::A::ADJ").fixed_at, "the original adjust-in is fixed by the take-back");
+  // Recording the reason now closes it at once.
+  assert.equal((await Write._applyOp(supa, { op: "answer", key: "WIR000000020::A::HOLD", reason: "Short count parked in hold", by: "Dylan" }, ctx)).status, "closed");
+  // Explained-no-fix path and reopen.
+  assert.equal((await Write._applyOp(supa, { op: "answer", key: "WIA00000010::A::ADJ", reason: "Keyed against the wrong part", by: "Dylan" }, ctx)).status, "closed");
+  assert.equal((await Write._applyOp(supa, { op: "reopen", key: "WIA00000010::A::ADJ", by: "Dylan" }, ctx)).status, "answered");
+});
+
+test("a closed flag is never reopened or rewritten by the sync", async () => {
+  const supa = mockSupa();
+  const feed = { rows: baseFeed() };
+  await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) });
+  const f = supa.T("inv_watch_flags").get("WIR000040984::D::HOLD");
+  Object.assign(f, { status: "closed", reason: "x", closed_how: "explained", verdict: "KEEP ME" });
+  await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) });
+  assert.equal(f.status, "closed"); assert.equal(f.verdict, "KEEP ME");
+});
+
+test("a feed missing a required column stops before anything is written", async () => {
+  const supa = mockSupa();
+  const bad = async () => ({ ok: true, status: 200, text: async () => `<feed><entry><d:RefNbr>R</d:RefNbr><d:Line>1</d:Line><d:Date>2026-01-02T00:00:00</d:Date></entry></feed>` });
+  const r = await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: bad });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /missing required column\(s\): docType, pn, qty, direction\. Columns seen: RefNbr, Line, Date/);
+  assert.equal(supa.T("inv_transactions").size, 0);
+  assert.match(supa.T("sync_heartbeats").get("inv-watch-sync").note, /^ERROR /);
+});
+
+test("probe reads a sample and writes nothing", async () => {
+  const feed = { rows: baseFeed() };
+  const p = await I.probe(ENV, fakeFetch(feed));
+  assert.equal(p.ok, true);
+  assert.equal(p.fieldMap.toLocation, "ToLocation");
+  assert.ok(p.kinds.transfer >= 1);
+  assert.ok(p.triggersInSample.some(t => t.key === "WIR000040984::D::HOLD"));
+  assert.deepEqual(p.columnsSeen.slice(0, 3), ["RefNbr", "Line", "DocType"]);
+});
+
+test("the date filter is written against the GI's own date column name", async () => {
+  const supa = mockSupa();
+  const rows = baseFeed().map(r => { const o = Object.assign({}, r, { TranDate: r.Date }); delete o.Date; return o; });
+  const seen = [];
+  const f = async (url) => {
+    const u = new URL(url); const filter = decodeURIComponent(u.searchParams.get("$filter") || ""); seen.push(filter);
+    const xml = (list) => toXml(list).replace(/<d:TranDate>(\d{4}-\d{2}-\d{2})<\/d:TranDate>/g, "<d:TranDate>$1T00:00:00</d:TranDate>");
+    if (!filter) return { ok: true, status: 200, text: async () => xml(rows.slice(0, 1)) };
+    const m = filter.match(/^TranDate ge datetime'(\d{4}-\d{2}-\d{2})T.*TranDate lt datetime'(\d{4}-\d{2}-\d{2})T/);
+    if (!m) return { ok: false, status: 400, text: async () => "bad filter" };
+    const top = +u.searchParams.get("$top"), skip = +u.searchParams.get("$skip");
+    return { ok: true, status: 200, text: async () => xml(rows.filter(r => r.TranDate >= m[1] && r.TranDate < m[2]).slice(skip, skip + top)) };
+  };
+  const r = await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: f });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(supa.T("inv_watch_state").get("sync").data.fieldMap.date, "TranDate");
+  assert.ok(seen.filter(Boolean).every(x => x.startsWith("TranDate ge ")));
+  assert.equal(supa.T("inv_watch_flags").size, 3);
+});
+
+test("a deploy alone pulls nothing: the sync is off until Sync now turns it on", async () => {
+  const supa = mockSupa();
+  supa.T("inv_watch_state").delete("config");
+  const stats = { calls: 0 };
+  const feed = { rows: baseFeed() };
+  const r = await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed, stats) });
+  assert.deepEqual(r, { ok: true, skipped: "not enabled" });
+  assert.equal(stats.calls, 0, "Acumatica was not called");
+  assert.equal(supa.T("inv_transactions").size, 0);
+  assert.equal(supa.T("sync_heartbeats").size, 0);
+  // Sync now flips the switch (the hand-off itself needs a site URL, absent here).
+  const w = await Write._applyOp(supa, { op: "runNow", by: "Dylan" }, { origin: "http://127.0.0.1:9", token: "t" });
+  assert.equal(supa.T("inv_watch_state").get("config").data.enabled, true);
+  assert.equal(supa.T("inv_watch_state").get("config").data.enabledBy, "Dylan");
+  assert.equal(w.ok, false, "no background function to reach in the test");
+  const r2 = await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed, stats) });
+  assert.equal(r2.mode, "backfill");
+});
+
+test("setConfig keeps only known keys", async () => {
+  const supa = mockSupa();
+  const r = await Write._applyOp(supa, { op: "setConfig", config: { holdLocations: "invhold, lmhold ,qchold", minUnits: 10, evil: 1, historyComplete: 1 } }, {});
+  assert.deepEqual(r.config, { enabled: true, holdLocations: ["INVHOLD", "LMHOLD", "QCHOLD"], minUnits: 10, historyComplete: true });
+});
