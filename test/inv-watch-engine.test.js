@@ -135,7 +135,7 @@ test("a hold move that mixes unbacked and real stock is split, and the email say
   const h = run(L, "WIR000041500::P20::HOLD");
   assert.equal(h.verdict, "NEVER THERE");
   assert.deepEqual(h.split, { unbacked: 18, backed: 26 });
-  assert.ok(h.evidence.lines.some(x => /keyed at this same rack: CIA00001200/.test(x)));
+  assert.ok(h.evidence.lines.some(x => /largest: CIA00001200 on 2026-07-14, \+18 at LM0101, keyed at this same rack/.test(x)));
   assert.match(W.emailFor(h, { now: NOW }).body, /18 of these trace back to adjustments with no receipt behind them, and 26 are covered by receipts\./);
 });
 

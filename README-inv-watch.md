@@ -40,11 +40,30 @@ Changed: one sidebar button and two script tags in `index.html`, one schedule st
 
    Flags are only opened for the last 30 days, so for older documents open the part's flag drawer and read the totals and ledger, or query `inv_transactions` for the part.
 
+## First live load, 12/14/2026
+
+Run from the deploy preview before merging.
+
+- **Feed:** every column mapped. Transfers come as two lines (out-line with To Location, in-line at the destination). Adjust-outs come as negative Qty with Direction +1. The reason for an adjustment is the document description; the reason code is always INADJUST.
+- **Load:** 356,365 lines from 1/1/2026 in two runs.
+- **Flags:** 275 open for 11/14 to 12/14 on parts the planner buys or builds with.
+
+Checked against the manual digs by running the engine over each part's real lines:
+
+| Part | Manual dig | Engine on live data |
+|---|---|---|
+| 18362-2 | WIA00001929 added 132 at LM0301 with nothing behind it | Same. The 132 moved LM0301 to INVHOLD on WIR000039708 trace to it (129 of 132) |
+| 18328 | 81 added by CIA00000896 and CIA00001960; 27 in INVHOLD likely not real | Same 81. 20 of the 27 trace to the adjust-ins |
+| 18199-2 | 26 from rack LM0101 looked real | 26 covered by receipts, and since moved back out of hold |
+| 19797 | About 4 of 13 in hold looked real | The 4 moved on WIR000041898 are covered by receipts |
+| 18391 | 9 in INVHOLD; system far above the line | Hold balance 9. WIA00000918 added 33 at LM0528 with nothing behind it |
+| 18175 | 172 moved to INVHOLD matched receipt RC000006213 (170), so probably real | **Differs.** CIA00001299 adjusted in 173 on 6/25, eight days after RC000006213 received 170 on 6/17. 145 of the 172 trace to adjustments |
+
 ## Known limits
 
-- **The GI is heavy.** Its screen cannot produce a record count, and a test call to its OData feed from a signed-in browser got no answer in 150 seconds on 12/14. That may be how the browser session authenticates rather than the feed itself, but the first Sync now is the real test. Every request has a 100-second limit and a stopped run leaves its reason on the tab.
-
+- **The GI's OData feed answers in a few seconds a page from Netlify.** A test call from a signed-in browser session hung; that was the session, not the feed. Every request still has a 100-second limit.
 - **History starts 1/1/2026** until the GI's date filter is pushed back to go-live. Every verdict is marked low confidence with "History incomplete" until `INV_WATCH_HISTORY_COMPLETE=1` is set (and `INV_WATCH_HISTORY_START` to the new date before the first sync).
+- **Flags open only for planner item types base_bom, options, service and kit.** Finished units and do-not-order items are stored but not flagged (`INV_WATCH_FLAG_ITEM_TYPES`).
 - **Production order materials (GI641759) are not synced yet.** "Used, not recorded" is called from repeat adjust-outs, not from built-versus-issued.
 - **Hold balance comes from the transaction ledger,** not from a location snapshot, so it is only as complete as the history.
 
