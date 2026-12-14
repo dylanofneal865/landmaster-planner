@@ -138,8 +138,11 @@ exports.handler = async (event) => {
   const minWriteBuild = Number(settingsRow && settingsRow.data && settingsRow.data.minWriteBuild) || 0;
   if (minWriteBuild > 0 && clientBuild < minWriteBuild) return { statusCode: 409, body: JSON.stringify({ error: "app build is stale", minWriteBuild, clientBuild }) };
 
-  let origin = process.env.URL || null;
-  try { if (!origin && event.rawUrl) origin = new URL(event.rawUrl).origin; } catch (_) {}
+  // Start the run on the SAME deploy that received this request (a deploy
+  // preview must not reach across to production). env URL is the fallback.
+  let origin = null;
+  try { if (event.rawUrl) origin = new URL(event.rawUrl).origin; } catch (_) {}
+  if (!origin) origin = process.env.URL || null;
   const results = [];
   for (const w of writes) results.push(await applyOp(supa, w, { origin, token: FS_EDIT_TOKEN }));
   return { statusCode: 200, body: JSON.stringify({ ok: results.every(r => r.ok), results }) };

@@ -263,6 +263,28 @@ test("finished units and parts the planner does not buy are not flagged", async 
   assert.equal(supa.T("inv_transactions").size, feed.rows.length, "their lines are still stored");
 });
 
+test("one run at a time: a second start while a run holds the lease pulls nothing", async () => {
+  const supa = mockSupa();
+  const feed = { rows: baseFeed() };
+  const stats = { calls: 0 };
+  let second = null;
+  const inner = fakeFetch(feed, stats);
+  // While the first run is mid-pull, start a second one.
+  const f = async (url, opts) => { if (stats.calls === 2 && !second) second = Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) }); return inner(url, opts); };
+  const first = await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: f });
+  assert.equal(first.ok, true); assert.equal(first.mode, "backfill");
+  assert.deepEqual(await second, { ok: true, skipped: "another run is in progress" });
+  assert.equal(supa.T("inv_watch_state").get("sync").data.leaseUntil, null, "lease released at the end");
+  // A stale lease (a run that was killed) does not block forever.
+  supa.T("inv_watch_state").get("sync").data.leaseUntil = new Date(Date.now() - 1000).toISOString();
+  assert.equal((await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) })).mode, "incremental");
+  // A failed run releases it too.
+  const supa2 = mockSupa();
+  const bad = async () => ({ ok: false, status: 500, text: async () => "boom" });
+  assert.equal((await Sync._runInvWatchSync({ supa: supa2, env: ENV, log: quiet, fetchImpl: bad })).ok, false);
+  assert.equal(supa2.T("inv_watch_state").get("sync").data.leaseUntil, null);
+});
+
 test("a closed flag is never reopened or rewritten by the sync", async () => {
   const supa = mockSupa();
   const feed = { rows: baseFeed() };

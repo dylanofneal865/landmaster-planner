@@ -444,6 +444,25 @@ async function runInvWatchSync(opts) {
     return { ok: true, skipped: "not enabled" };
   }
   const sync = state.sync || {};
+  // ONE RUN AT A TIME. A run takes a 14-minute lease; a second start while
+  // it is held (Sync now pressed twice, or the tick firing during a long
+  // first load) does nothing. Two runs walking the first load together
+  // could leave the cursor ahead of a week that never finished.
+  if (sync.leaseUntil && Date.parse(sync.leaseUntil) > Date.now() && !o.force) {
+    log(`another run holds the lease until ${sync.leaseUntil} — nothing pulled`);
+    return { ok: true, skipped: "another run is in progress" };
+  }
+  sync.leaseUntil = new Date(Date.now() + 14 * 60000).toISOString();
+  try { await saveSyncState(supa, sync); } catch (err) { return bail("state", err.message); }
+  try {
+    return await runLeased({ o, e, log, supa, t0, bail, state, sync });
+  } finally {
+    sync.leaseUntil = null;
+    try { await saveSyncState(supa, sync); } catch (err) { log(`could not release the lease: ${err.message}`); }
+  }
+}
+
+async function runLeased({ o, e, log, supa, t0, bail, state, sync }) {
   const cfg = configFromEnv(e, state.config);
   const holdSet = new Set(cfg.holdLocations.map(s => s.toUpperCase()));
   const todayIso = new Date().toISOString().slice(0, 10);
