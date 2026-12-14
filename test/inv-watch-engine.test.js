@@ -338,6 +338,8 @@ test("every email opens by saying it is automated, and still passes the wording 
   assert.equal(d.subject, "Adjustments and hold moves to look into - 12/14");
   assert.deepEqual(d.lines.map(l => [l.n, l.section]), [[1, "fresh"], [2, "notFixed"]]);
   assert.ok(d.body.includes("WIR000040984"));
+  const sameDay = W.buildDigest({ fresh: [Object.assign({}, f, { tran_date: "2026-12-14" })] }, { now });
+  assert.ok(sameDay.body.includes("on 12/14 on WIR000040984") && !/\btoday\b/.test(sameDay.body));   // may be sent a day late
 });
 
 test("picking the daily email: new first by cover, follow-ups after 3 workdays, weekly re-ask, two strikes go to purchasing", () => {
