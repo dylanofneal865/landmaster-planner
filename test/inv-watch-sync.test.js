@@ -10,7 +10,8 @@ const Write = require("../netlify/functions/inv-watch-write.js");
 const I = Sync._internals;
 
 /* ---------- in-memory Supabase ---------- */
-const PK = { inv_transactions: "id", inv_watch_flags: "key", inv_watch_state: "key", sync_heartbeats: "name", audit: "id", parts: "pn", frame_schedule: "fg_sku" };
+const PK = { inv_transactions: "id", inv_watch_flags: "key", inv_watch_state: "key", sync_heartbeats: "name", audit: "id", parts: "pn", frame_schedule: "fg_sku", inv_watch_inbox: "id" };
+let _autoId = 0;
 function mockSupa() {
   const tables = {};
   const T = (n) => (tables[n] = tables[n] || new Map());
@@ -22,6 +23,8 @@ function mockSupa() {
       neq(c, v) { q.filters.push(r => String(r[c]) !== String(v)); return b; },
       in(c, vs) { const s = new Set(vs.map(String)); q.filters.push(r => s.has(String(r[c]))); return b; },
       gte(c, v) { q.filters.push(r => String(r[c]) >= String(v)); return b; },
+      is(c, v) { q.filters.push(r => (r[c] == null) === (v == null)); return b; },
+      limit(n) { q.range = [0, n - 1]; return b; },
       or(expr) {
         const parts = expr.match(/[a-z_]+\.(?:eq\.[^,]+|in\.\([^)]*\))/g) || [];
         const preds = parts.map(p => {
@@ -42,6 +45,7 @@ function mockSupa() {
       const tbl = T(name), pk = PK[name];
       if (q.op === "upsert") {
         for (const r of q.payload) {
+          if (r[pk] == null && name === "inv_watch_inbox") r[pk] = ++_autoId;
           const id = r[pk];
           if (tbl.has(id) && q.opts.ignoreDuplicates) continue;
           tbl.set(id, Object.assign({}, tbl.get(id) || {}, JSON.parse(JSON.stringify(r))));
@@ -406,4 +410,87 @@ test("setConfig keeps only known keys", async () => {
   const r = await Write._applyOp(supa, { op: "setConfig", config: { holdLocations: "invhold, lmhold ,qchold", minUnits: 10, evil: 1, historyComplete: 1 } }, {});
   assert.deepEqual(r.config, { enabled: true, holdLocations: ["INVHOLD", "LMHOLD", "QCHOLD"], minUnits: 10, historyComplete: true });
   assert.deepEqual((await Write._applyOp(supa, { op: "setConfig", config: { flagItemTypes: "Base_BOM, service" } }, {})).config.flagItemTypes, ["base_bom", "service"]);
+});
+
+/* ---------- inbox + daily email ---------- */
+const flagRow = (o) => Object.assign({ key: "K", pn: "A", ref_nbr: "WIA00000001", type: "ADJ_IN", verdict: "NEVER THERE", status: "open", qty: 10, value: 100, tran_date: iso(-2),
+  location: "LM0101", created_by: "someone", followup_count: 0, reason: null, emailed_at: null, answered_at: null, fixed_at: null, evidence: {}, split: { unbacked: 10, backed: 0 } }, o);
+
+test("inbox: sent-marks and answers go through the tab's own rules", async () => {
+  const supa = mockSupa();
+  supa.T("inv_watch_flags").set("K1", flagRow({ key: "K1" }));
+  supa.T("inv_watch_flags").set("K2", flagRow({ key: "K2", fixed_at: new Date().toISOString() }));
+  supa.T("inv_watch_flags").set("K3", flagRow({ key: "K3", status: "closed" }));
+  await supa.from("inv_watch_inbox").insert([
+    { action: "emailed", flag_key: "K1", by: "daily email" },
+    { action: "emailed", flag_key: "K2", by: "daily email" },
+    { action: "answer", flag_key: "K2", text: "Found at LM0404, moved back.", by: "inventory@whisperev.com" },
+    { action: "answer", flag_key: "K1", text: "   ", by: "inventory@whisperev.com" },        // no reason: must not apply
+    { action: "answer", flag_key: "K3", text: "late answer", by: "inventory@whisperev.com" }, // closed: must not apply
+    { action: "answer", flag_key: "NOPE", text: "x", by: "inventory@whisperev.com" },         // unknown flag
+    { action: "digest_sent", text: "{}" },                                                    // bookkeeping: left alone
+  ]);
+  const r = await I.processInbox(supa, () => {});
+  assert.equal(r.applied, 3);
+  assert.equal(r.failed, 3);
+  const f = (k) => supa.T("inv_watch_flags").get(k);
+  assert.equal(f("K1").status, "emailed");
+  assert.ok(f("K1").emailed_at);
+  assert.equal(f("K1").reason, null);
+  assert.equal(f("K2").status, "closed");               // reason + fix already in Acumatica
+  assert.equal(f("K2").reason, "Found at LM0404, moved back.");
+  assert.equal(f("K3").status, "closed");
+  assert.equal(f("K3").reason, null);
+  const rows = [...supa.T("inv_watch_inbox").values()];
+  assert.equal(rows.filter(x => x.processed_at).length, 6);
+  assert.equal(rows.find(x => x.action === "digest_sent").processed_at, undefined);
+  // a second pass applies nothing twice
+  const again = await I.processInbox(supa, () => {});
+  assert.deepEqual([again.applied, again.failed], [0, 0]);
+});
+
+test("inbox: a follow-up counts once and restarts the clock", async () => {
+  const supa = mockSupa();
+  const old = new Date(Date.now() - 6 * 864e5).toISOString();
+  supa.T("inv_watch_flags").set("K1", flagRow({ key: "K1", status: "emailed", emailed_at: old }));
+  await supa.from("inv_watch_inbox").insert([{ action: "followup", flag_key: "K1", by: "daily email" }]);
+  await I.processInbox(supa, () => {});
+  const f = supa.T("inv_watch_flags").get("K1");
+  assert.equal(f.followup_count, 1);
+  assert.ok(f.emailed_at > old);
+});
+
+test("daily email: stored whole, numbered, with the flag behind each number", async () => {
+  const supa = mockSupa();
+  const old = new Date(Date.now() - 8 * 864e5).toISOString();
+  supa.T("parts").set("A", { pn: "A", data: { itemType: "base_bom", cost: 10, onHand: 500, daily: 10 } });
+  supa.T("parts").set("B", { pn: "B", data: { itemType: "base_bom", cost: 10, onHand: 20, daily: 10 } });
+  supa.T("inv_watch_flags").set("N1", flagRow({ key: "N1", pn: "A", ref_nbr: "WIA00000011", value: 900 }));
+  supa.T("inv_watch_flags").set("N2", flagRow({ key: "N2", pn: "B", ref_nbr: "WIA00000012", value: 60 }));
+  supa.T("inv_watch_flags").set("F1", flagRow({ key: "F1", pn: "C", ref_nbr: "WIA00000013", status: "emailed", emailed_at: old }));
+  supa.T("inv_watch_flags").set("F2", flagRow({ key: "F2", pn: "D", ref_nbr: "WIA00000014", status: "emailed", emailed_at: old, followup_count: 2 }));
+  supa.T("inv_watch_flags").set("A1", flagRow({ key: "A1", pn: "E", ref_nbr: "WIA00000015", status: "answered", reason: "will count", answered_at: old, emailed_at: old }));
+  supa.T("inv_watch_flags").set("A2", flagRow({ key: "A2", pn: "E", ref_nbr: "WIA00000016", status: "answered", reason: "counted", answered_at: old, emailed_at: old, fixed_at: old }));
+  supa.T("inv_watch_flags").set("X1", flagRow({ key: "X1", pn: "Z", ref_nbr: "WIA00000017", status: "closed" }));
+  supa.T("inv_watch_flags").set("M1", flagRow({ key: "M1", pn: "A", ref_nbr: "CIA00000018", created_by: "doneal", value: 99999 }));   // purchasing's own adjustment
+  const cfg = I.configFromEnv({}, {});
+  const d = await I.buildDigestState(supa, cfg, { to: ["inventory@whisperev.com"], cc: [] }, () => {}, new Date());
+  assert.deepEqual(d.to, ["inventory@whisperev.com"]);
+  assert.deepEqual(d.lines.map(l => [l.n, l.key, l.section]), [[1, "N2", "fresh"], [2, "N1", "fresh"], [3, "F1", "followUps"], [4, "A1", "notFixed"]]);   // B has 2 days of cover, so it leads
+  assert.deepEqual(d.forOwner.map(f => f.key), ["F2", "M1"]);    // two follow-ups with no reason, and purchasing's own document
+  assert.ok(!d.body.includes("CIA00000018"));
+  assert.match(d.body, /^Good (morning|afternoon),\n\nThis is an automated message\. Our system flagged the items below and needs a reason for each one\./);
+  assert.match(d.body, /\n1\. .*WIA00000012/);
+  assert.match(d.body, /\n4\. .*WIA00000015/);
+  assert.ok(!d.body.includes("WIA00000017") && !d.body.includes("WIA00000016") && !d.body.includes("WIA00000014"));
+  assert.deepEqual(require("../lib/inv-watch-engine.js").emailViolations(d.body), []);
+  assert.equal(supa.T("inv_watch_state").get("digest").data.subject, d.subject);
+});
+
+test("config: the daily email's addresses are cleaned before they are stored", async () => {
+  const supa = mockSupa();
+  const r = await Write._applyOp(supa, { op: "setConfig", config: { contacts: { to: "inventory@whisperev.com; not-an-address", cc: ["doneal@whisperusa.com"] } }, by: "t" }, {});
+  assert.equal(r.ok, true);
+  const c = supa.T("inv_watch_state").get("config").data.contacts;
+  assert.deepEqual(c, { to: ["inventory@whisperev.com"], cc: ["doneal@whisperusa.com"] });
 });

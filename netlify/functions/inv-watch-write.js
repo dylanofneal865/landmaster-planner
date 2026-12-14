@@ -26,7 +26,7 @@
 
 const { createClient } = require("@supabase/supabase-js");
 
-const CONFIG_KEYS = ["holdLocations", "flagItemTypes", "minUnits", "minUsd", "flagLookbackDays", "historyComplete", "historyStart"];
+const CONFIG_KEYS = ["holdLocations", "flagItemTypes", "minUnits", "minUsd", "flagLookbackDays", "historyComplete", "historyStart", "contacts", "digestMax", "ownUsers"];
 const clean = (v, max) => String(v == null ? "" : v).trim().slice(0, max || 200);
 
 async function applyOp(supa, w, ctx) {
@@ -87,6 +87,11 @@ async function applyOp(supa, w, ctx) {
         if (!(k in inCfg)) continue;
         if (k === "holdLocations") next[k] = (Array.isArray(inCfg[k]) ? inCfg[k] : String(inCfg[k]).split(",")).map(s => clean(s, 30).toUpperCase()).filter(Boolean).slice(0, 20);
         else if (k === "flagItemTypes") next[k] = (Array.isArray(inCfg[k]) ? inCfg[k] : String(inCfg[k]).split(",")).map(s => clean(s, 30).toLowerCase()).filter(Boolean).slice(0, 20);
+        else if (k === "contacts") {
+          const list = (v) => (Array.isArray(v) ? v : String(v || "").split(/[;,]/)).map(x => clean(x, 120)).filter(x => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(x)).slice(0, 10);
+          next[k] = { to: list(inCfg[k] && inCfg[k].to), cc: list(inCfg[k] && inCfg[k].cc) };
+        }
+        else if (k === "ownUsers") next[k] = (Array.isArray(inCfg[k]) ? inCfg[k] : String(inCfg[k]).split(",")).map(s => clean(s, 60)).filter(Boolean).slice(0, 20);
         else if (k === "historyComplete") next[k] = !!inCfg[k];
         else if (k === "historyStart") { if (/^\d{4}-\d{2}-\d{2}$/.test(String(inCfg[k]))) next[k] = String(inCfg[k]); }
         else { const n = Number(inCfg[k]); if (Number.isFinite(n) && n >= 0) next[k] = n; }

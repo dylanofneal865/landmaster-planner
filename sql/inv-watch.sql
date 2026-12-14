@@ -104,3 +104,23 @@ drop policy if exists inv_watch_flags_anon_select on public.inv_watch_flags;
 create policy inv_watch_flags_anon_select on public.inv_watch_flags for select to anon using (true);
 drop policy if exists inv_watch_state_anon_select on public.inv_watch_state;
 create policy inv_watch_state_anon_select on public.inv_watch_state for select to anon using (true);
+
+-- 4. Inbox for the daily email. The scheduled task that sends the email
+--    and reads inventory's replies only INSERTS here; the sync applies
+--    each row to its flag through the same rules as the tab.
+create table if not exists public.inv_watch_inbox (
+  id           bigint generated always as identity primary key,
+  action       text not null,              -- emailed | followup | answer | (task bookkeeping: digest_drafted, digest_sent, reply_seen)
+  flag_key     text,
+  text         text,                       -- the reason, in inventory's words; or JSON for bookkeeping rows
+  by           text,
+  source       text,                       -- Outlook message id, when there is one
+  created_at   timestamptz not null default now(),
+  processed_at timestamptz,
+  result       text
+);
+create index if not exists inv_watch_inbox_open on public.inv_watch_inbox (processed_at, action);
+create index if not exists inv_watch_inbox_source on public.inv_watch_inbox (source);
+alter table public.inv_watch_inbox enable row level security;
+drop policy if exists inv_watch_inbox_anon_select on public.inv_watch_inbox;
+create policy inv_watch_inbox_anon_select on public.inv_watch_inbox for select to anon using (true);
