@@ -1,0 +1,665 @@
+// ADJUSTMENT & HOLD WATCH -- transactions sync + flagging.
+//
+// Pulls the Acumatica GI "LM Planner Inventory Transactions" (GI641760)
+// into public.inv_transactions, then runs lib/inv-watch-engine.js over
+// every part that had an adjustment or a move into hold and keeps
+// public.inv_watch_flags current.
+//
+// THREE ENTRY POINTS
+//   1. Scheduled tick (every 15 min, netlify.toml). The pull does not
+//      fit a scheduled function's 30 s, so the tick only hands off to
+//      inv-watch-sync-background (15-minute limit) and returns. Same
+//      shape as acumatica-service-usage-sync.
+//   2. runInvWatchSync(opts) -- the shared runner the background
+//      function calls.
+//   3. probe(env) -- used by inv-watch-probe.js (its own function,
+//      because a scheduled function cannot be called by URL): reads ONE
+//      small page from the GI and reports the field names it found, how
+//      they mapped, sample rows and the triggers in them. Writes
+//      nothing. Run it first on a new deploy: it proves the GI's
+//      property names and how transfers come through before any row is
+//      stored.
+//
+// RUN SHAPE
+//   * Off until enabled: a deploy alone pulls nothing. "Sync now" on the
+//     tab turns it on (inv_watch_state 'config'.enabled).
+//   * Backfill: one-week windows from INV_WATCH_HISTORY_START to today.
+//     The cursor (week + page inside it) is saved in inv_watch_state
+//     'sync' after every week and on every stop, so a run that is cut
+//     short or times out never repeats work. Spans several runs.
+//   * Every request has a hard timeout; a feed that does not answer
+//     ends the run with a note on the heartbeat, never silently.
+//   * Then incremental: last 3 days every run, last 45 days once a day
+//     (catches documents released late).
+//   * Flag pass after every write: parts with a new adjustment or hold
+//     move, plus every part that still has an open flag.
+//
+// ISOLATION CONTRACT
+//   - Writes ONLY inv_transactions, inv_watch_flags, inv_watch_state,
+//     its own sync_heartbeats row ("inv-watch-sync"), and one audit row
+//     per run that changed something.
+//   - READS parts (cost only). Touches no other table.
+//   - Never writes to Acumatica. Never writes on-hand.
+//
+// ENV (same Acumatica / Supabase vars as acumatica-sync.js, plus):
+//   ACUMATICA_INV_TRAN_GI_NAME      default "LM Planner Inventory Transactions"
+//   INV_WATCH_HISTORY_START         default 2026-01-01 (the GI's own date filter)
+//   INV_WATCH_HISTORY_COMPLETE      "1" once the GI goes back to go-live
+//   INV_WATCH_HOLD_LOCATIONS        default "INVHOLD,LMHOLD"
+//   INV_WATCH_FLAG_LOOKBACK_DAYS    default 30 (older adjustments are evidence, not flags)
+//   INV_WATCH_MIN_UNITS / _MIN_USD  default 5 / 50
+//   INV_WATCH_FLAG_ITEM_TYPES       default base_bom,options,service,kit (planner item types that get flags)
+//   INV_WATCH_PAGE_SIZE             default 1000 (lower it if the GI answers slowly)
+//   FS_EDIT_TOKEN                   shared write token (hand-off + probe)
+
+const { createClient } = require("@supabase/supabase-js");
+const { beat: _beat, fail: _fail, guard: _guard } = require("./_heartbeat.js");
+const Engine = require("../../lib/inv-watch-engine.js");
+
+const HB = "inv-watch-sync";
+const BACKGROUND_FN = "inv-watch-sync-background";
+const HANDOFF_TIMEOUT_MS = 8000;
+const PAGE_SIZE = 1000;
+const MAX_PAGES_PER_WINDOW = 200;
+const BACKFILL_WINDOW_DAYS = 7;
+// One request may take this long and no longer. Without it a request
+// that never answers would sit until the platform kills the run, and a
+// killed run writes no note: the one failure this file must never have.
+const REQUEST_TIMEOUT_MS = 100000;
+const UPSERT_BATCH = 500;
+const MAX_PNS_PER_RUN = 400;
+
+const FIELD_CANDIDATES = {
+  refNbr: ["RefNbr", "ReferenceNbr", "RefNumber"],
+  lineNbr: ["Line", "LineNbr", "LineNumber"],
+  docType: ["DocType", "DocumentType"],
+  tranType: ["TranType", "TransactionType"],
+  date: ["Date", "TranDate", "TransactionDate"],
+  branch: ["Branch", "BranchID"],
+  pn: ["Part", "InventoryID", "Inventory_ID"],
+  warehouse: ["Warehouse", "SiteID"],
+  location: ["Location", "LocationID"],
+  toWarehouse: ["ToWarehouse", "ToSiteID"],
+  toLocation: ["ToLocation", "ToLocationID"],
+  qty: ["Qty", "Quantity"],
+  direction: ["Direction", "InvtMult"],
+  uom: ["UOM"],
+  unitCost: ["UnitCost"],
+  cost: ["Cost", "ExtCost", "TranCost"],
+  reasonCode: ["ReasonCode"],
+  lineDesc: ["LineDesc", "TranDesc"],
+  poReceipt: ["POReceipt", "POReceiptNbr"],
+  soNbr: ["SONbr", "SOOrderNbr"],
+  shipmentNbr: ["ShipmentNbr"],
+  released: ["Released"],
+  status: ["Status"],
+  sourceModule: ["SourceModule", "OrigModule"],
+  sourceRef: ["SourceRef", "OrigRefNbr"],
+  docDesc: ["DocDesc", "Description"],
+  piRef: ["PIRef", "PIID"],
+  createdBy: ["CreatedBy", "CreatedByID"],
+  createdOn: ["CreatedOn", "CreatedDateTime"],
+};
+const REQUIRED = ["refNbr", "lineNbr", "docType", "date", "pn", "qty", "direction"];
+
+/* ---------------- parsing (pure, tested) ---------------- */
+
+function decodeEntities(s) {
+  if (typeof s !== "string") return s;
+  return s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#39;/g, "'")
+    .replace(/&#[xX]([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(+d))
+    .replace(/&amp;/g, "&");   // MUST be last
+}
+function splitEntries(xml) { return String(xml || "").split(/<entry[^>]*>/i).slice(1); }
+
+// One pass over an entry: every <d:Name ...>value</d:Name> (and the
+// self-closed null form) into { Name: value|null }, plus declared types.
+function parseEntry(raw) {
+  const out = {}, types = {};
+  const re = /<d:([A-Za-z0-9_]+)((?:\s[^>]*?)?)(?:\/>|>([\s\S]*?)<\/d:\1>)/g;
+  let m;
+  while ((m = re.exec(raw))) {
+    const attrs = m[2] || "";
+    const t = attrs.match(/m:type="([^"]+)"/i);
+    if (t) types[m[1]] = t[1];
+    out[m[1]] = /m:null="true"/i.test(attrs) || m[3] === undefined ? null : decodeEntities(m[3].trim());
+  }
+  return { fields: out, types };
+}
+
+// Map logical field -> the property name this feed actually uses.
+function detectFieldMap(fieldNames) {
+  const lower = new Map(fieldNames.map(n => [n.toLowerCase(), n]));
+  const map = {}, missing = [];
+  for (const [logical, cands] of Object.entries(FIELD_CANDIDATES)) {
+    const hit = cands.map(c => lower.get(c.toLowerCase())).find(Boolean);
+    if (hit) map[logical] = hit; else missing.push(logical);
+  }
+  return { map, missing, missingRequired: missing.filter(k => REQUIRED.includes(k)) };
+}
+
+const toNum = (v) => { const n = parseFloat(String(v == null ? "" : v).trim()); return Number.isFinite(n) ? n : 0; };
+const toStr = (v) => { const s = String(v == null ? "" : v).trim(); return s || null; };
+function toDateStr(v) { const m = String(v || "").match(/^(\d{4})-(\d{2})-(\d{2})/); return m ? `${m[1]}-${m[2]}-${m[3]}` : null; }
+function toBool(v) {
+  if (v == null) return null;
+  const s = String(v).trim().toLowerCase();
+  if (s === "true" || s === "1" || s === "yes") return true;
+  if (s === "false" || s === "0" || s === "no") return false;
+  return null;
+}
+function toTs(v) {
+  const s = String(v || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}T/.test(s)) return null;
+  return /(Z|[+-]\d{2}:?\d{2})$/.test(s) ? s : s + "Z";   // Acumatica audit stamps are UTC
+}
+
+function normalizeRow(fields, map) {
+  const g = (k) => (map[k] ? fields[map[k]] : null);
+  const refNbr = toStr(g("refNbr")), lineNbr = toStr(g("lineNbr")), pn = toStr(g("pn")), date = toDateStr(g("date"));
+  if (!refNbr || !lineNbr || !pn || !date) return null;
+  // SIGN. Stock effect = Direction x Qty, and BOTH can be negative: an
+  // adjustment that takes stock out comes through as Qty -5, Direction +1
+  // (seen on the live feed 12/14/2026), while an issue is Qty 5,
+  // Direction -1. Stored as qty >= 0 and direction = the sign of the effect.
+  const dirRaw = toNum(g("direction")), qtyRaw = toNum(g("qty"));
+  const effect = (dirRaw === 0 ? 1 : dirRaw) * qtyRaw;
+  const relRaw = toBool(g("released")), statusRaw = toStr(g("status"));
+  const row = {
+    id: [toStr(g("docType")) || "?", refNbr, lineNbr].map(s => String(s).replace(/::/g, "_")).join("::"),
+    ref_nbr: refNbr, line_nbr: lineNbr, doc_type: toStr(g("docType")), tran_type: toStr(g("tranType")),
+    tran_date: date, branch: toStr(g("branch")), pn,
+    warehouse: toStr(g("warehouse")), location: toStr(g("location")),
+    to_warehouse: toStr(g("toWarehouse")), to_location: toStr(g("toLocation")),
+    qty: Math.abs(qtyRaw), direction: effect > 0 ? 1 : effect < 0 ? -1 : (dirRaw < 0 ? -1 : 1),
+    uom: toStr(g("uom")), unit_cost: Math.abs(toNum(g("unitCost"))), ext_cost: Math.abs(toNum(g("cost"))),
+    reason_code: toStr(g("reasonCode")), line_desc: toStr(g("lineDesc")),
+    po_receipt: toStr(g("poReceipt")), so_nbr: toStr(g("soNbr")), shipment_nbr: toStr(g("shipmentNbr")),
+    released: relRaw != null ? relRaw : (statusRaw ? /^(r|released|completed)$/i.test(statusRaw) : null), status: statusRaw,
+    source_module: toStr(g("sourceModule")), source_ref: toStr(g("sourceRef")),
+    doc_desc: toStr(g("docDesc")), pi_ref: toStr(g("piRef")),
+    created_by: toStr(g("createdBy")), created_on: toTs(g("createdOn")),
+  };
+  row.kind = Engine.classify(row).kind;
+  return row;
+}
+
+function dateLiteral(iso, form) {
+  return form === "datetimeoffset" ? `datetimeoffset'${iso}T00:00:00Z'` : `datetime'${iso}T00:00:00'`;
+}
+function windowFilter(field, fromIso, toIso, form) {
+  return `${field} ge ${dateLiteral(fromIso, form)} and ${field} lt ${dateLiteral(toIso, form)}`;
+}
+function addDaysIso(iso, n) { const d = new Date(iso + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
+function nextMonthIso(iso) { const d = new Date(iso + "T00:00:00Z"); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() + 1); return d.toISOString().slice(0, 10); }
+
+function configFromEnv(e, stateCfg) {
+  const s = stateCfg || {};
+  const list = (v, d) => String(v || d).split(",").map(x => x.trim()).filter(Boolean);
+  return {
+    holdLocations: s.holdLocations || list(e.INV_WATCH_HOLD_LOCATIONS, "INVHOLD,LMHOLD"),
+    minUnits: Number(s.minUnits ?? e.INV_WATCH_MIN_UNITS ?? 5),
+    minUsd: Number(s.minUsd ?? e.INV_WATCH_MIN_USD ?? 50),
+    historyStart: s.historyStart || e.INV_WATCH_HISTORY_START || "2026-01-01",
+    historyComplete: s.historyComplete != null ? !!s.historyComplete : String(e.INV_WATCH_HISTORY_COMPLETE || "") === "1",
+    flagLookbackDays: Number(s.flagLookbackDays ?? e.INV_WATCH_FLAG_LOOKBACK_DAYS ?? 30),
+    // Finished units and other do-not-order items are adjusted for sales and
+    // RMA paperwork, not stock accuracy. Flags open only for parts the
+    // planner buys or builds with.
+    flagItemTypes: s.flagItemTypes || list(e.INV_WATCH_FLAG_ITEM_TYPES, "base_bom,options,service,kit"),
+  };
+}
+
+/* ---------------- flag rows (pure, tested) ---------------- */
+
+// Turn one part's lines into the flag rows to insert and the updates
+// for flags that already exist. Never changes status / reason / emailed
+// fields of an existing flag except to auto-close one that has BOTH a
+// reason and a fix.
+function planFlags({ pn, lines, existing, cfg, flagSince, partCost, nowIso, eligible }) {
+  const inserts = [], updates = [];
+  const byKey = new Map((existing || []).map(f => [f.key, f]));
+  const triggers = Engine.findTriggers(lines, cfg);
+  const seen = new Map();
+  for (const t of triggers) {
+    if (!(t.value > 0) && partCost > 0) t.value = Math.round(t.qty * partCost * 100) / 100;
+    const inv = Engine.investigate(t, lines, { cfg });
+    seen.set(t.key, Object.assign({}, t, inv));
+    const old = byKey.get(t.key);
+    if (old && old.status === "closed") continue;
+    if (!old) {
+      if (eligible === false) continue;
+      if (String(t.tran_date) < String(flagSince)) continue;
+      if (!Engine.isMaterial(t, cfg) || inv.quiet) continue;
+    }
+    const core = {
+      pn, type: t.type, ref_nbr: t.ref_nbr, tran_date: t.tran_date, created_on: t.created_on, created_by: t.created_by,
+      qty: t.qty, value: t.value, location: t.location, from_location: t.from_location, to_location: t.to_location,
+      reason_code: t.reason_code, line_desc: t.line_desc, pi_ref: t.pi_ref,
+      verdict: inv.verdict, confidence: inv.confidence, ask: inv.ask, split: inv.split, evidence: inv.evidence, updated_at: nowIso,
+    };
+    if (!old) inserts.push(Object.assign({ key: t.key, status: "open" }, core));
+    else updates.push({ key: t.key, patch: core });
+  }
+  // WITHDRAW. A flag nobody has acted on, whose trigger is gone (the
+  // document was reversed, or the rules no longer call it a trigger) or
+  // now reads as quiet or below the threshold, is closed as "withdrawn".
+  // A flag someone has emailed or answered is never withdrawn.
+  const withdrawn = new Set();
+  for (const f of (existing || [])) {
+    if (f.status !== "open" || f.emailed_at || String(f.reason || "").trim()) continue;
+    const now = seen.get(f.key);
+    if (now && !now.quiet && Engine.isMaterial(now, cfg) && eligible !== false) continue;
+    withdrawn.add(f.key);
+    const i = updates.findIndex(u => u.key === f.key);
+    if (i >= 0) updates.splice(i, 1);
+    updates.push({ key: f.key, patch: { status: "closed", closed_at: nowIso, closed_by: "sync", closed_how: "withdrawn", updated_at: nowIso } });
+  }
+  // Fixed / activity for everything still open on this part.
+  const open = (existing || []).filter(f => f.status !== "closed" && !withdrawn.has(f.key)).map(f => Object.assign({}, f, seen.get(f.key) || {}, { status: f.status, reason: f.reason, fixed_at: f.fixed_at }))
+    .concat(inserts.map(f => Object.assign({ reason: null, fixed_at: null }, f)));
+  for (const f of open) {
+    const fx = Engine.checkFixed(f, lines, cfg);
+    const patch = { activity: fx.activity };
+    if (fx.fixed && !f.fixed_at) { patch.fixed_at = nowIso; patch.fixed_how = fx.how; }
+    if ((fx.fixed || f.fixed_at) && String(f.reason || "").trim()) {
+      Object.assign(patch, { status: "closed", closed_at: nowIso, closed_by: "sync", closed_how: "fixed" });
+    }
+    const ins = inserts.find(i => i.key === f.key);
+    if (ins) Object.assign(ins, patch);
+    else {
+      const u = updates.find(x => x.key === f.key);
+      if (u) Object.assign(u.patch, patch); else updates.push({ key: f.key, patch: Object.assign({ updated_at: nowIso }, patch) });
+    }
+  }
+  return { inserts, updates, triggers: triggers.length };
+}
+
+/* ---------------- I/O ---------------- */
+
+function clientFromEnv() {
+  const { SUPABASE_URL, SUPABASE_SERVICE_KEY } = process.env;
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) return null;
+  return createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY, { auth: { autoRefreshToken: false, persistSession: false } });
+}
+function giBaseUrl(e) {
+  const gi = encodeURIComponent(e.ACUMATICA_INV_TRAN_GI_NAME || "LM Planner Inventory Transactions");
+  return `${e.ACUMATICA_BASE_URL}/OData/${e.ACUMATICA_COMPANY || "LIVE"}/${gi}`;
+}
+async function fetchPage(url, e, fetchImpl, timeoutMs) {
+  const auth = Buffer.from(`${e.ACUMATICA_USERNAME}:${e.ACUMATICA_PASSWORD}`).toString("base64");
+  const limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : REQUEST_TIMEOUT_MS;
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  let timer = null;
+  const timedOut = new Promise(res => { timer = setTimeout(() => { if (ctrl) ctrl.abort(); res({ ok: false, status: 0, text: `no answer from Acumatica in ${Math.round(limit / 1000)}s`, timedOut: true }); }, limit); });
+  const call = (async () => {
+    const resp = await (fetchImpl || fetch)(url, { headers: { Authorization: `Basic ${auth}`, Accept: "application/atom+xml" }, signal: ctrl ? ctrl.signal : undefined });
+    const text = await resp.text();
+    return { ok: resp.ok, status: resp.status, text };
+  })().catch(err => ({ ok: false, status: 0, text: (err && err.name === "AbortError") ? `no answer from Acumatica in ${Math.round(limit / 1000)}s` : `request failed: ${(err && err.message) || err}`, timedOut: !!(err && err.name === "AbortError") }));
+  try { return await Promise.race([call, timedOut]); } finally { clearTimeout(timer); }
+}
+
+// Pull one date window, page by page. onPage(rows) is awaited per page.
+// Returns { ok, rows, pages, form } or { ok:false, error }.
+async function pullWindow({ e, fromIso, toIso, dateField, form, map, onPage, deadlineAt, shouldStop, log, fetchImpl, top, startSkip, requestTimeoutMs, maxPages }) {
+  const base = giBaseUrl(e);
+  const forms = form ? [form] : ["datetime", "datetimeoffset"];
+  const size = top || PAGE_SIZE;
+  let usedForm = null, total = 0, pages = 0, fieldMap = map || null, tagNames = null, types = {};
+  // nextSkip on a stopped return = the first page NOT stored yet, so the
+  // next run picks up at that page instead of redoing the window.
+  for (let skip = Math.max(0, Number(startSkip) || 0), page = 0; page < (maxPages || MAX_PAGES_PER_WINDOW); page++, skip += size) {
+    if ((deadlineAt && Date.now() > deadlineAt) || (shouldStop && shouldStop())) return { ok: false, error: "deadline", rows: total, pages, form: usedForm, map: fieldMap, nextSkip: skip };
+    let res = null, lastErr = "";
+    for (const f of (usedForm ? [usedForm] : forms)) {
+      const qs = [`$top=${size}`, `$skip=${skip}`, `$filter=${encodeURIComponent(windowFilter(dateField, fromIso, toIso, f))}`];
+      const r = await fetchPage(`${base}?${qs.join("&")}`, e, fetchImpl, requestTimeoutMs);
+      if (r.ok) { res = r; usedForm = f; break; }
+      lastErr = r.timedOut ? `${r.text} (${fromIso}..${toIso}, row ${skip})` : `HTTP ${r.status} (filter form ${f}): ${r.text.slice(0, 300).replace(/\s+/g, " ")}`;
+      log(`window ${fromIso}..${toIso} page ${page} failed — ${lastErr}`);
+      if (r.timedOut) break;   // a slow feed is not a filter-syntax problem; do not burn another timeout on the other form
+    }
+    if (!res) return { ok: false, error: lastErr || "fetch failed", rows: total, pages, form: usedForm, map: fieldMap, nextSkip: skip };
+    const entries = splitEntries(res.text);
+    pages++;
+    const parsed = entries.map(parseEntry);
+    if (!fieldMap && parsed.length) {
+      tagNames = Object.keys(parsed[0].fields); types = parsed[0].types;
+      const d = detectFieldMap(tagNames);
+      if (d.missingRequired.length) return { ok: false, error: `GI is missing required column(s): ${d.missingRequired.join(", ")}. Columns seen: ${tagNames.join(", ")}`, tagNames };
+      fieldMap = d.map;
+      log(`field map: ${JSON.stringify(fieldMap)}${d.missing.length ? ` — not found: ${d.missing.join(", ")}` : ""}`);
+    }
+    const rows = [];
+    for (const p of parsed) { const r = normalizeRow(p.fields, fieldMap || {}); if (r) rows.push(r); }
+    total += rows.length;
+    if (rows.length && onPage) await onPage(rows, parsed);
+    if (entries.length < size) break;
+  }
+  return { ok: true, rows: total, pages, form: usedForm, map: fieldMap, tagNames, types };
+}
+
+// One unfiltered row: learn what this GI calls its columns BEFORE the
+// first dated pull, so the $filter is written against the real name of
+// the date column instead of a guess.
+async function discoverMap(e, fetchImpl, timeoutMs) {
+  const r = await fetchPage(`${giBaseUrl(e)}?$top=1`, e, fetchImpl, timeoutMs);
+  if (!r.ok) return { ok: false, error: r.timedOut ? r.text : `HTTP ${r.status} from the GI: ${r.text.slice(0, 300).replace(/\s+/g, " ")}` };
+  const entries = splitEntries(r.text);
+  if (!entries.length) return { ok: false, error: "the GI answered with no rows" };
+  const p = parseEntry(entries[0]);
+  const tagNames = Object.keys(p.fields);
+  const d = detectFieldMap(tagNames);
+  if (d.missingRequired.length) return { ok: false, error: `GI is missing required column(s): ${d.missingRequired.join(", ")}. Columns seen: ${tagNames.join(", ")}`, tagNames };
+  return { ok: true, map: d.map, missing: d.missing, tagNames, types: p.types };
+}
+
+async function loadState(supa) {
+  const { data, error } = await supa.from("inv_watch_state").select("key, data").in("key", ["sync", "config"]);
+  if (error) throw new Error(`inv_watch_state read failed: ${error.message} (has sql/inv-watch.sql been run?)`);
+  const out = { sync: {}, config: {} };
+  for (const r of data || []) out[r.key] = r.data || {};
+  return out;
+}
+async function saveSyncState(supa, sync) {
+  const { error } = await supa.from("inv_watch_state").upsert({ key: "sync", data: sync, updated_at: new Date().toISOString() });
+  if (error) throw new Error(`inv_watch_state write failed: ${error.message}`);
+}
+async function upsertRows(supa, rows, log) {
+  // The same line can appear twice in one page boundary; last wins.
+  const byId = new Map(rows.map(r => [r.id, Object.assign({ synced_at: new Date().toISOString() }, r)]));
+  const list = [...byId.values()];
+  for (let i = 0; i < list.length; i += UPSERT_BATCH) {
+    const batch = list.slice(i, i + UPSERT_BATCH);
+    let { error } = await supa.from("inv_transactions").upsert(batch);
+    if (error) ({ error } = await supa.from("inv_transactions").upsert(batch));
+    if (error) throw new Error(`inv_transactions upsert failed: ${error.message}`);
+  }
+  return list.length;
+}
+async function linesForPart(supa, pn) {
+  const all = [];
+  for (let from = 0; from < 200000; from += 1000) {
+    const { data, error } = await supa.from("inv_transactions").select("*").eq("pn", pn).order("tran_date", { ascending: true }).order("id", { ascending: true }).range(from, from + 999);
+    if (error) throw new Error(`inv_transactions read failed for ${pn}: ${error.message}`);
+    all.push(...(data || []));
+    if (!data || data.length < 1000) break;
+  }
+  return all;
+}
+async function knownLines(supa, fromIso) {
+  const m = new Map();
+  for (let from = 0; from < 400000; from += 1000) {
+    const { data, error } = await supa.from("inv_transactions").select("id, released").gte("tran_date", fromIso).order("id", { ascending: true }).range(from, from + 999);
+    if (error) throw new Error(`inv_transactions read failed: ${error.message}`);
+    for (const r of data || []) m.set(r.id, r.released);
+    if (!data || data.length < 1000) break;
+  }
+  return m;
+}
+const isCandidate = (r, holdSet) => r.kind === "adjustment" || holdSet.has(String(r.location || "").toUpperCase()) || holdSet.has(String(r.to_location || "").toUpperCase());
+
+async function candidatePnsSince(supa, sinceIso, holdList) {
+  const pns = new Set();
+  const or = [`kind.eq.adjustment`, `location.in.(${holdList.join(",")})`, `to_location.in.(${holdList.join(",")})`].join(",");
+  for (let from = 0; from < 500000; from += 1000) {
+    const { data, error } = await supa.from("inv_transactions").select("pn").gte("tran_date", sinceIso).or(or).order("id").range(from, from + 999);
+    if (error) throw new Error(`candidate scan failed: ${error.message}`);
+    for (const r of data || []) pns.add(r.pn);
+    if (!data || data.length < 1000) break;
+  }
+  return pns;
+}
+
+async function flagPass({ supa, pns, cfg, flagSince, deadlineAt, log }) {
+  const nowIso = new Date().toISOString();
+  let inserted = 0, updated = 0, closed = 0, done = 0, skipped = 0;
+  for (const pn of pns) {
+    if (deadlineAt && Date.now() > deadlineAt) break;
+    const [lines, ex, part] = await Promise.all([
+      linesForPart(supa, pn),
+      supa.from("inv_watch_flags").select("*").eq("pn", pn),
+      supa.from("parts").select("pn, data").eq("pn", pn).maybeSingle(),
+    ]);
+    if (ex.error) throw new Error(`inv_watch_flags read failed: ${ex.error.message}`);
+    const pdata = (part && part.data && part.data.data) || null;
+    const partCost = Number(pdata && pdata.cost) || 0;
+    const types = (cfg.flagItemTypes || []).map(x => String(x).toLowerCase());
+    const eligible = !types.length || (!!pdata && types.includes(String(pdata.itemType || "").toLowerCase()));
+    if (!eligible) skipped++;
+    const plan = planFlags({ pn, lines, existing: ex.data || [], cfg, flagSince, partCost, nowIso, eligible });
+    if (plan.inserts.length) {
+      const { error } = await supa.from("inv_watch_flags").upsert(plan.inserts, { onConflict: "key", ignoreDuplicates: true });
+      if (error) throw new Error(`inv_watch_flags insert failed: ${error.message}`);
+      inserted += plan.inserts.length;
+    }
+    for (const u of plan.updates) {
+      const { error } = await supa.from("inv_watch_flags").update(u.patch).eq("key", u.key).neq("status", "closed");
+      if (error) throw new Error(`inv_watch_flags update failed: ${error.message}`);
+      updated++; if (u.patch.status === "closed") closed++;
+    }
+    done++;
+  }
+  log(`flag pass: ${done}/${pns.length} parts (${skipped} not a planner buy/build part), ${inserted} new flags, ${updated} refreshed, ${closed} closed`);
+  return { parts: done, of: pns.length, inserted, updated, closed, skipped };
+}
+
+/* ---------------- the runner ---------------- */
+
+async function runInvWatchSync(opts) {
+  const o = opts || {};
+  const e = o.env || process.env;
+  const log = o.log || ((m, d) => console.log(`[inv-watch-sync] ${m}`, d || ""));
+  const supa = o.supa;
+  const t0 = Date.now();
+  const bail = async (stage, error) => { await _fail(supa, HB, `${stage}: ${error}`, log); return { ok: false, stage, error }; };
+  if (!supa) return { ok: false, stage: "config", error: "no Supabase client (SUPABASE_URL / SUPABASE_SERVICE_KEY)" };
+  if (!e.ACUMATICA_BASE_URL || !e.ACUMATICA_USERNAME || !e.ACUMATICA_PASSWORD) return bail("config", "missing Acumatica env vars");
+
+  let state;
+  try { state = await loadState(supa); } catch (err) { return bail("state", err.message); }
+  // GO-LIVE GATE. Deploying this code starts nothing. The sync stays off
+  // until "Sync now" is pressed on the tab (inv-watch-write op runNow
+  // sets config.enabled), so the feed can be checked first.
+  if (!(state.config && state.config.enabled) && !o.force) {
+    log("not enabled yet (press Sync now on the Adjustments & Holds tab) — nothing pulled");
+    return { ok: true, skipped: "not enabled" };
+  }
+  const sync = state.sync || {};
+  // ONE RUN AT A TIME. A run takes a 14-minute lease; a second start while
+  // it is held (Sync now pressed twice, or the tick firing during a long
+  // first load) does nothing. Two runs walking the first load together
+  // could leave the cursor ahead of a week that never finished.
+  if (sync.leaseUntil && Date.parse(sync.leaseUntil) > Date.now() && !o.force) {
+    log(`another run holds the lease until ${sync.leaseUntil} — nothing pulled`);
+    return { ok: true, skipped: "another run is in progress" };
+  }
+  sync.leaseUntil = new Date(Date.now() + 14 * 60000).toISOString();
+  try { await saveSyncState(supa, sync); } catch (err) { return bail("state", err.message); }
+  try {
+    return await runLeased({ o, e, log, supa, t0, bail, state, sync });
+  } finally {
+    sync.leaseUntil = null;
+    try { await saveSyncState(supa, sync); } catch (err) { log(`could not release the lease: ${err.message}`); }
+  }
+}
+
+async function runLeased({ o, e, log, supa, t0, bail, state, sync }) {
+  const cfg = configFromEnv(e, state.config);
+  const holdSet = new Set(cfg.holdLocations.map(s => s.toUpperCase()));
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const tomorrow = addDaysIso(todayIso, 1);
+  if (!sync.flagSince) sync.flagSince = addDaysIso(todayIso, -cfg.flagLookbackDays);
+  if (!sync.fieldMap) {
+    let d;
+    try { d = await discoverMap(e, o.fetchImpl, o.requestTimeoutMs); } catch (err) { return bail("discover", (err && err.message) || String(err)); }
+    if (!d.ok) return bail("discover", d.error);
+    sync.fieldMap = d.map;
+    log(`field map: ${JSON.stringify(d.map)}${d.missing.length ? ` — not found: ${d.missing.join(", ")}` : ""}`);
+  }
+  const dateField = sync.fieldMap.date;
+  // Every incremental run re-reads the last few days, so "was in the pull"
+  // is not "is new". `known` holds what is already stored for the window
+  // (id -> released); only a line that is new, or newly released, sends
+  // its part back through the flag pass.
+  const touched = new Set(), pulled = new Set();
+  let known = null;
+  let rowsWritten = 0, pages = 0, newLines = 0;
+  const onPage = async (rows) => {
+    rowsWritten += await upsertRows(supa, rows, log);
+    for (const r of rows) {
+      if (known && known.has(r.id) && known.get(r.id) === r.released) continue;
+      newLines++;
+      pulled.add(r.pn);
+      if (r.tran_date >= sync.flagSince && isCandidate(r, holdSet)) touched.add(r.pn);
+    }
+  };
+  const pageSize = Math.max(1, Math.min(1000, Number(o.pageSize || e.INV_WATCH_PAGE_SIZE) || PAGE_SIZE));
+  const pull = async (fromIso, toIso, startSkip) => {
+    const r = await pullWindow({ e, fromIso, toIso, dateField, form: sync.filterForm, map: sync.fieldMap, onPage, deadlineAt: o.deadlineAt, shouldStop: o.shouldStop, log, fetchImpl: o.fetchImpl, top: pageSize, startSkip, requestTimeoutMs: o.requestTimeoutMs });
+    pages += r.pages || 0;
+    if (r.form) sync.filterForm = r.form;
+    if (r.map) sync.fieldMap = r.map;
+    return r;
+  };
+
+  try {
+    let mode = "incremental", backfillJustFinished = false;
+    if (!sync.backfillDone) {
+      mode = "backfill";
+      let cur = sync.backfillNext || cfg.historyStart;
+      let startSkip = Number(sync.backfillSkip) || 0;
+      while (cur < tomorrow) {
+        const step = addDaysIso(cur, BACKFILL_WINDOW_DAYS);
+        const end = step < tomorrow ? step : tomorrow;
+        const r = await pull(cur, end, startSkip);
+        if (!r.ok) {
+          // Save the week AND the page inside it, so no run ever repeats work.
+          sync.backfillNext = cur; sync.backfillSkip = Number(r.nextSkip) || 0;
+          await saveSyncState(supa, sync);
+          if (r.error === "deadline") { await _beat(supa, HB, `first load in progress: through ${cur}, ${rowsWritten} lines this run`, log); return { ok: true, mode, partial: true, through: cur, rowsWritten, pages }; }
+          return bail("backfill", `${cur}..${end}: ${r.error}`);
+        }
+        log(`backfill ${cur}..${end}: ${r.rows} rows`);
+        cur = end; startSkip = 0; sync.backfillNext = cur; sync.backfillSkip = 0;
+        await saveSyncState(supa, sync);
+      }
+      sync.backfillDone = true; backfillJustFinished = true;
+    } else {
+      const deep = sync.lastDeepDay !== todayIso;
+      const fromIso = addDaysIso(todayIso, deep ? -45 : -3);
+      known = await knownLines(supa, fromIso);
+      const r = await pull(fromIso, tomorrow);
+      if (!r.ok) { await saveSyncState(supa, sync); return bail("incremental", r.error); }
+      if (deep) sync.lastDeepDay = todayIso;
+    }
+
+    // Flag pass. A QUEUE, not a one-shot list: parts waiting to be looked
+    // at are kept in state (pendingPns) until they have been, so a first
+    // load with more candidates than one run can handle loses none of
+    // them (566 candidates against a 400-part run on the first live load,
+    // 12/14/2026). New candidates go on the queue; parts with an open flag
+    // are refreshed only when something of theirs was pulled this run.
+    // A rescan (asked for through inv-watch-write op "rescan", e.g. after
+    // changing thresholds or hold locations) re-queues every candidate
+    // part in the flag window, exactly like the end of the first load.
+    const rescan = !!(state.config && state.config.rescanRequested);
+    const fresh = (backfillJustFinished || rescan) ? new Set([...(await candidatePnsSince(supa, sync.flagSince, cfg.holdLocations)), ...touched]) : touched;
+    if (rescan) {
+      const { error: rErr } = await supa.from("inv_watch_state").upsert({ key: "config", data: Object.assign({}, state.config, { rescanRequested: false }), updated_at: new Date().toISOString() });
+      if (rErr) log(`could not clear the rescan request: ${rErr.message}`);
+    }
+    const queue = [...new Set([...(Array.isArray(sync.pendingPns) ? sync.pendingPns : []), ...fresh])];
+    const { data: openRows, error: openErr } = await supa.from("inv_watch_flags").select("pn").neq("status", "closed");
+    if (openErr) throw new Error(`inv_watch_flags read failed: ${openErr.message}`);
+    const refresh = [...new Set((openRows || []).map(r => r.pn))].filter(pn => (backfillJustFinished || rescan || pulled.has(pn)) && !queue.includes(pn));
+    const ordered = [...queue, ...refresh].slice(0, MAX_PNS_PER_RUN);
+    const fp = await flagPass({ supa, pns: ordered, cfg, flagSince: sync.flagSince, deadlineAt: o.deadlineAt, log });
+    const doneSet = new Set(ordered.slice(0, fp.parts));
+    sync.pendingPns = queue.filter(pn => !doneSet.has(pn));
+    fp.waiting = sync.pendingPns.length;
+
+    sync.lastRunAt = new Date().toISOString();
+    sync.lastRun = { mode, rowsWritten, newLines, pages, flags: fp, ms: Date.now() - t0 };
+    await saveSyncState(supa, sync);
+    if (fp.inserted > 0 || fp.closed > 0 || mode === "backfill") {
+      const auditId = `audit_inv_watch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const { error: aErr } = await supa.from("audit").upsert([{ id: auditId, data: { id: auditId, ts: new Date().toISOString(), type: "inv-watch-sync", msg: `Adjustment & hold watch (${mode}): ${rowsWritten} transaction lines, ${fp.inserted} new flags, ${fp.closed} closed`, detail: sync.lastRun } }]);
+      if (aErr) log(`AUDIT WRITE FAILED: ${aErr.message}`);
+    }
+    await _beat(supa, HB, `${mode}: ${mode === "backfill" ? rowsWritten : newLines} ${mode === "backfill" ? "lines" : "new lines"}, ${fp.inserted} new flags, ${fp.closed} closed${fp.waiting ? `, ${fp.waiting} parts still to look at` : ""}`, log);
+    return { ok: true, mode, rowsWritten, pages, flags: fp };
+  } catch (err) {
+    try { await saveSyncState(supa, sync); } catch (_) {}
+    return bail("run", (err && err.message) || String(err));
+  }
+}
+
+// Read-only look at the feed. Nothing is written anywhere.
+async function probe(e, fetchImpl) {
+  const log = () => {};
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const got = [], raw = [];
+  // The probe runs inside an ordinary function (about 10 s on some plans, 26 s at most), so each request gets 8 s.
+  const disc = await discoverMap(e, fetchImpl, 8000);
+  if (!disc.ok) return { ok: false, error: disc.error, columnsSeen: disc.tagNames || null };
+  const r = await pullWindow({ e, fromIso: addDaysIso(todayIso, -3), toIso: addDaysIso(todayIso, 1), dateField: disc.map.date, map: disc.map, onPage: async (rows, parsed) => { got.push(...rows); for (const p of parsed) raw.push(p.fields); }, log, fetchImpl, top: 1000, requestTimeoutMs: 15000, maxPages: 1 });
+  if (!r.ok) return { ok: false, error: r.error, columnsSeen: disc.tagNames };
+  r.tagNames = disc.tagNames; r.types = disc.types;
+  const cfg = configFromEnv(e, {});
+  const count = (k) => got.reduce((m, x) => { const v = String(x[k] || "<blank>"); m[v] = (m[v] || 0) + 1; return m; }, {});
+  const byPn = new Map();
+  for (const x of got) { if (!byPn.has(x.pn)) byPn.set(x.pn, []); byPn.get(x.pn).push(x); }
+  const triggers = [];
+  for (const [, ls] of byPn) triggers.push(...Engine.findTriggers(ls, cfg));
+  const d = detectFieldMap(r.tagNames || []);
+  return {
+    ok: true, rows: got.length, filterForm: r.form, columnsSeen: r.tagNames, columnTypes: r.types, fieldMap: r.map, notFound: d.missing,
+    docTypes: count("doc_type"), tranTypes: count("tran_type"), kinds: count("kind"), sourceModules: count("source_module"), released: count("released"),
+    transfersSample: got.filter(x => x.kind === "transfer").slice(0, 6),
+    adjustmentsSample: got.filter(x => x.kind === "adjustment").slice(0, 6),
+    triggersInSample: triggers.slice(0, 20),
+    rawSigns: raw.filter(f => /adj/i.test(String(f[r.map.docType] || ""))).slice(0, 12).map(f => ({ ref: f[r.map.refNbr], qty: f[r.map.qty], direction: f[r.map.direction], cost: f[r.map.cost], docDesc: f[r.map.docDesc] || null })),
+    negativeQtyByDocType: raw.reduce((m, f) => { if (parseFloat(f[r.map.qty]) < 0) { const k = String(f[r.map.docType]); m[k] = (m[k] || 0) + 1; } return m; }, {}),
+    note: "Sample is the first 1000 lines of the last 3 days. Triggers here are found without history, so no verdicts.",
+  };
+}
+
+function siteOrigin(event) {
+  const env = process.env.URL;
+  if (env && /^https?:\/\//i.test(env)) return env.replace(/\/+$/, "");
+  try { if (event && event.rawUrl) return new URL(event.rawUrl).origin; } catch (_) { /* fall through */ }
+  const h = event && event.headers && (event.headers.host || event.headers.Host);
+  return h ? `https://${h}` : null;
+}
+async function handOff(event, fetchImpl) {
+  const token = process.env.FS_EDIT_TOKEN || "";
+  if (!token) return { ok: false, why: "env FS_EDIT_TOKEN is not set, so the background function would refuse the run" };
+  const origin = siteOrigin(event);
+  if (!origin) return { ok: false, why: "no site URL" };
+  const url = `${origin}/.netlify/functions/${BACKGROUND_FN}`;
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), HANDOFF_TIMEOUT_MS) : null;
+  try {
+    const resp = await (fetchImpl || fetch)(url, { method: "POST", headers: { "Content-Type": "application/json", "x-fs-edit-token": token }, body: JSON.stringify({ source: HB }), signal: ctrl ? ctrl.signal : undefined });
+    return resp.status === 202 ? { ok: true } : { ok: false, why: `HTTP ${resp.status} from ${url} (expected 202)` };
+  } catch (err) {
+    return { ok: false, why: `${url}: ${(err && err.message) || err}` };
+  } finally { if (timer) clearTimeout(timer); }
+}
+
+exports.handler = _guard(HB, async (event) => {
+  const log = (m, d) => console.log(`[inv-watch-sync] ${m}`, d || "");
+  const handed = await handOff(event);
+  if (handed.ok) return { statusCode: 200, body: JSON.stringify({ handedOff: true, to: BACKGROUND_FN }) };
+  log(`hand-off FAILED: ${handed.why}`);
+  await _fail(clientFromEnv(), HB, `scheduled tick could not start the background run: ${handed.why}`, log);
+  return { statusCode: 200, body: JSON.stringify({ handedOff: false, why: handed.why }) };
+});
+
+exports._runInvWatchSync = runInvWatchSync;
+exports._clientFromEnv = clientFromEnv;
+exports._probe = probe;
+exports._internals = { discoverMap, parseEntry, splitEntries, detectFieldMap, normalizeRow, windowFilter, planFlags, configFromEnv, pullWindow, probe, nextMonthIso, addDaysIso, FIELD_CANDIDATES, REQUIRED };

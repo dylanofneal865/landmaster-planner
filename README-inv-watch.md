@@ -1,0 +1,74 @@
+# Adjustments & Holds: go-live steps
+
+The tab takes the Inventory Reconciliation slot in the sidebar. Until the steps below are done it shows a setup notice and nothing else changes.
+
+## What was added
+
+| File | What it is |
+|---|---|
+| `js/29-page-inv-watch.js` | The tab |
+| `lib/inv-watch-engine.js` | Triggers, investigation, verdicts, email wording, fixed check |
+| `netlify/functions/inv-watch-sync.js` | 15-minute tick; hands off to the background run |
+| `netlify/functions/inv-watch-sync-background.js` | The pull from Acumatica and the flag pass |
+| `netlify/functions/inv-watch-probe.js` | Read-only feed check |
+| `netlify/functions/inv-watch-write.js` | Status changes (emailed, reason, close, reopen) |
+| `sql/inv-watch.sql` | Three new tables |
+| `test/` | Engine, sync and writer tests |
+
+Changed: one sidebar button and two script tags in `index.html`, one schedule stanza in `netlify.toml`. No other existing file is touched. `js/26-page-cycle-counts.js` stays loaded because the Backup Buy Queue, the part drawer and Flag for count use it; its page is still reachable from **Count ledger** on the new tab.
+
+## Steps, in order
+
+1. **Run `sql/inv-watch.sql`** in the Supabase SQL editor. New tables only.
+2. **Deploy.** No new environment variables are required. Optional ones are listed at the top of `inv-watch-sync.js`. Deploying pulls nothing: the sync stays off until step 4.
+3. **Open the tab and press Check Acumatica feed.** Nothing is written. Confirm:
+   - every field in `fieldMap` is filled and `notFound` is empty or harmless;
+   - `docTypes` shows adjustments and transfers under names the engine reads (`kinds` has `adjustment` and `transfer`);
+   - `transfersSample` shows either a To Location on the out-line or a second in-line.
+4. **Press Sync now.** This turns the sync on and starts the first load: about 325k lines, one week at a time. How many runs it takes depends on how fast the GI answers; the tab shows how far it has loaded, and a run that is cut short picks up at the same page. After that it runs every 15 minutes. If the GI answers slowly, set `INV_WATCH_PAGE_SIZE` lower (default 1000).
+5. **Set Send to** on the tab to the inventory address.
+6. **Acceptance check** before any email goes to inventory. Compare the tab against the manual digs:
+
+| Part | What the manual dig found |
+|---|---|
+| 18362-2 | WIA00001929 on 10/13 added 132 at LM0301 with no receipt or transfer behind it |
+| 18328 | Only 45 ever received. CIA00000896 (+68, LM0407) and CIA00001960 (+13, LM0403) added 81. WIR000039381 moved 27 to INVHOLD |
+| 18175 | WIR000040984 on 11/17 moved 172 from RMSTOR-LM to INVHOLD. Receipt RC000006213 was 170 |
+| 18199-2 | 44 moved to INVHOLD on 11/30. 26 traced to rack LM0101 and looked real; 18 went back to a July count problem |
+| 19797 | 13 in INVHOLD, about 4 looked real |
+| 18391 | System showed 61 on 11/11 with 3 on the line |
+
+   Flags are only opened for the last 30 days, so for older documents open the part's flag drawer and read the totals and ledger, or query `inv_transactions` for the part.
+
+## First live load, 12/14/2026
+
+Run from the deploy preview before merging.
+
+- **Feed:** every column mapped. Transfers come as two lines (out-line with To Location, in-line at the destination). Adjust-outs come as negative Qty with Direction +1. The reason for an adjustment is the document description; the reason code is always INADJUST.
+- **Load:** 356,365 lines from 1/1/2026 in two runs.
+- **Flags:** 275 open for 11/14 to 12/14 on parts the planner buys or builds with; 249 once flags under $50 are dropped (cheap hardware was crowding the top).
+
+Checked against the manual digs by running the engine over each part's real lines:
+
+| Part | Manual dig | Engine on live data |
+|---|---|---|
+| 18362-2 | WIA00001929 added 132 at LM0301 with nothing behind it | Same. The 132 moved LM0301 to INVHOLD on WIR000039708 trace to it (129 of 132) |
+| 18328 | 81 added by CIA00000896 and CIA00001960; 27 in INVHOLD likely not real | Same 81. 20 of the 27 trace to the adjust-ins |
+| 18199-2 | 26 from rack LM0101 looked real | 26 covered by receipts, and since moved back out of hold |
+| 19797 | About 4 of 13 in hold looked real | The 4 moved on WIR000041898 are covered by receipts |
+| 18391 | 9 in INVHOLD; system far above the line | Hold balance 9. WIA00000918 added 33 at LM0528 with nothing behind it |
+| 18175 | 172 moved to INVHOLD matched receipt RC000006213 (170), so probably real | **Differs.** CIA00001299 adjusted in 173 on 6/25, eight days after RC000006213 received 170 on 6/17. 145 of the 172 trace to adjustments |
+
+## Known limits
+
+- **The GI's OData feed answers in a few seconds a page from Netlify.** A test call from a signed-in browser session hung; that was the session, not the feed. Every request still has a 100-second limit.
+- **History starts 1/1/2026** until the GI's date filter is pushed back to go-live. Every verdict is marked low confidence with "History incomplete" until `INV_WATCH_HISTORY_COMPLETE=1` is set (and `INV_WATCH_HISTORY_START` to the new date before the first sync).
+- **Flags open only for planner item types base_bom, options, service and kit.** Finished units and do-not-order items are stored but not flagged (`INV_WATCH_FLAG_ITEM_TYPES`).
+- **Production order materials (GI641759) are not synced yet.** "Used, not recorded" is called from repeat adjust-outs, not from built-versus-issued.
+- **Hold balance comes from the transaction ledger,** not from a location snapshot, so it is only as complete as the history.
+
+## Tests
+
+```
+NODE_PATH=<folder with @supabase/supabase-js> node --test test/*.test.js
+```
