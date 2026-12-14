@@ -211,7 +211,7 @@ async function _iwProbe() {
       <div class="modal-body"><div class="dim tiny" style="margin-bottom:6px">${body.ok ? "The feed answered. Check that every field mapped and that transfers show a To Location or an in-line." : "The feed did not answer cleanly."} Nothing was written.</div>
       <pre style="max-height:60vh;overflow:auto;font-size:11px;white-space:pre-wrap">${esc(JSON.stringify(body, null, 2))}</pre></div>
       <div class="modal-foot"><button class="btn" data-close>Close</button></div>`);
-  } catch (err) { showToast(err.message, "warn", "Feed check failed"); }
+  } catch (err) { showToast("The feed check got no answer in time. The inquiry may be slow to respond; the sync itself waits up to 100 seconds a request, so Sync now can still work.", "warn", "Feed check", 12000); }
 }
 function _iwSetFilter(v) { IW_STATE.filter = v; refresh(); }
 function _iwSetVerdict(v) { IW_STATE.verdict = v || ""; refresh(); }

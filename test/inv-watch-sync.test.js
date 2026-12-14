@@ -80,7 +80,7 @@ function fakeFetch(rowsRef, stats) {
   return async (url) => {
     const u = new URL(url);
     const filter = decodeURIComponent(u.searchParams.get("$filter") || "");
-    if (!filter) return { ok: true, status: 200, text: async () => toXml(rowsRef.rows.slice(0, +u.searchParams.get("$top") || 1)) };   // discovery row
+    if (!filter) { if (stats) stats.calls++; return { ok: true, status: 200, text: async () => toXml(rowsRef.rows.slice(0, +u.searchParams.get("$top") || 1)) }; }   // discovery row
     const m = filter.match(/ge datetime'(\d{4}-\d{2}-\d{2})T.*lt datetime'(\d{4}-\d{2}-\d{2})T/);
     if (!m) return { ok: false, status: 400, text: async () => "bad filter " + filter };
     const top = +u.searchParams.get("$top"), skip = +u.searchParams.get("$skip");
@@ -154,6 +154,7 @@ test("backfill resumes after a deadline, then flags only what is new, material a
   assert.equal(d.verdict, "SHOULD BE HERE"); assert.equal(d.created_by, "JMyers"); assert.equal(d.evidence.lastReceipt.ref, "RC000006213");
   assert.equal(d.confidence, "high");
   assert.match(supa.T("sync_heartbeats").get("inv-watch-sync").note, /backfill: 11 lines, 3 new flags/);
+  assert.equal(st.backfillSkip, 0);
   assert.equal([...supa.T("audit").values()].filter(x => x.data.type === "inv-watch-sync").length, 1);
 });
 
@@ -195,6 +196,44 @@ test("incremental run: operator fields survive, a fix is seen, reason + fix clos
   // Explained-no-fix path and reopen.
   assert.equal((await Write._applyOp(supa, { op: "answer", key: "WIA00000010::A::ADJ", reason: "Keyed against the wrong part", by: "Dylan" }, ctx)).status, "closed");
   assert.equal((await Write._applyOp(supa, { op: "reopen", key: "WIA00000010::A::ADJ", by: "Dylan" }, ctx)).status, "answered");
+});
+
+test("a run cut short mid-week resumes at the next page, and ends with every line stored once", async () => {
+  const supa = mockSupa();
+  const feed = { rows: baseFeed() };
+  // 12 extra lines on one day so one week spans several 2-line pages.
+  for (let i = 0; i < 12; i++) feed.rows.push(feedRow({ RefNbr: "WIN" + String(i).padStart(8, "0"), Date: iso(-20), Part: "Z", SourceModule: "AM", Qty: "1" }));
+  const stats = { calls: 0 };
+  let budget = 9;                                    // stop after a few requests, mid-backfill
+  let r = await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed, stats), pageSize: 2, shouldStop: () => stats.calls >= budget });
+  assert.equal(r.partial, true);
+  const st = supa.T("inv_watch_state").get("sync").data;
+  assert.ok(st.backfillNext && !st.backfillDone);
+  const before = supa.T("inv_transactions").size;
+  assert.ok(before > 0 && before < feed.rows.length, `partial load stored ${before}`);
+  // Keep stopping every few requests until it finishes.
+  for (let i = 0; i < 40 && !supa.T("inv_watch_state").get("sync").data.backfillDone; i++) {
+    budget = stats.calls + 5;
+    r = await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed, stats), pageSize: 2, shouldStop: () => stats.calls >= budget });
+    assert.equal(r.ok, true, JSON.stringify(r));
+  }
+  assert.equal(supa.T("inv_watch_state").get("sync").data.backfillDone, true);
+  assert.equal(supa.T("inv_transactions").size, feed.rows.length);
+  assert.equal(supa.T("inv_watch_flags").size, 3);
+});
+
+test("a feed that never answers ends the run with a note, not silently", async () => {
+  const supa = mockSupa();
+  const feed = { rows: baseFeed() };
+  const real = fakeFetch(feed);
+  let n = 0;
+  const hang = (url, opts) => (++n === 1 ? real(url) : new Promise((_, rej) => { opts.signal.addEventListener("abort", () => { const e = new Error("aborted"); e.name = "AbortError"; rej(e); }); }));
+  const r = await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: hang, requestTimeoutMs: 40 });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /no answer from Acumatica in 0s \(\d{4}-\d{2}-\d{2}\.\.\d{4}-\d{2}-\d{2}, row 0\)/);
+  assert.match(supa.T("sync_heartbeats").get("inv-watch-sync").note, /^ERROR .*no answer from Acumatica/);
+  assert.equal(supa.T("inv_watch_state").get("sync").data.backfillSkip, 0);
+  assert.ok(supa.T("inv_watch_state").get("sync").data.backfillNext, "cursor saved so the next tick retries the same page");
 });
 
 test("a closed flag is never reopened or rewritten by the sync", async () => {

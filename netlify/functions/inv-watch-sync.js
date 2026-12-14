@@ -23,8 +23,12 @@
 // RUN SHAPE
 //   * Off until enabled: a deploy alone pulls nothing. "Sync now" on the
 //     tab turns it on (inv_watch_state 'config'.enabled).
-//   * Backfill: month windows from INV_WATCH_HISTORY_START to today,
-//     resumable (cursor in inv_watch_state 'sync'). Spans several runs.
+//   * Backfill: one-week windows from INV_WATCH_HISTORY_START to today.
+//     The cursor (week + page inside it) is saved in inv_watch_state
+//     'sync' after every week and on every stop, so a run that is cut
+//     short or times out never repeats work. Spans several runs.
+//   * Every request has a hard timeout; a feed that does not answer
+//     ends the run with a note on the heartbeat, never silently.
 //   * Then incremental: last 3 days every run, last 45 days once a day
 //     (catches documents released late).
 //   * Flag pass after every write: parts with a new adjustment or hold
@@ -44,6 +48,7 @@
 //   INV_WATCH_HOLD_LOCATIONS        default "INVHOLD,LMHOLD"
 //   INV_WATCH_FLAG_LOOKBACK_DAYS    default 30 (older adjustments are evidence, not flags)
 //   INV_WATCH_MIN_UNITS / _MIN_USD  default 5 / 50
+//   INV_WATCH_PAGE_SIZE             default 1000 (lower it if the GI answers slowly)
 //   FS_EDIT_TOKEN                   shared write token (hand-off + probe)
 
 const { createClient } = require("@supabase/supabase-js");
@@ -55,6 +60,11 @@ const BACKGROUND_FN = "inv-watch-sync-background";
 const HANDOFF_TIMEOUT_MS = 8000;
 const PAGE_SIZE = 1000;
 const MAX_PAGES_PER_WINDOW = 200;
+const BACKFILL_WINDOW_DAYS = 7;
+// One request may take this long and no longer. Without it a request
+// that never answers would sit until the platform kills the run, and a
+// killed run writes no note: the one failure this file must never have.
+const REQUEST_TIMEOUT_MS = 100000;
 const UPSERT_BATCH = 500;
 const MAX_PNS_PER_RUN = 400;
 
@@ -251,30 +261,41 @@ function giBaseUrl(e) {
   const gi = encodeURIComponent(e.ACUMATICA_INV_TRAN_GI_NAME || "LM Planner Inventory Transactions");
   return `${e.ACUMATICA_BASE_URL}/OData/${e.ACUMATICA_COMPANY || "LIVE"}/${gi}`;
 }
-async function fetchPage(url, e, fetchImpl) {
+async function fetchPage(url, e, fetchImpl, timeoutMs) {
   const auth = Buffer.from(`${e.ACUMATICA_USERNAME}:${e.ACUMATICA_PASSWORD}`).toString("base64");
-  const resp = await (fetchImpl || fetch)(url, { headers: { Authorization: `Basic ${auth}`, Accept: "application/atom+xml" } });
-  const text = await resp.text();
-  return { ok: resp.ok, status: resp.status, text };
+  const limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : REQUEST_TIMEOUT_MS;
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  let timer = null;
+  const timedOut = new Promise(res => { timer = setTimeout(() => { if (ctrl) ctrl.abort(); res({ ok: false, status: 0, text: `no answer from Acumatica in ${Math.round(limit / 1000)}s`, timedOut: true }); }, limit); });
+  const call = (async () => {
+    const resp = await (fetchImpl || fetch)(url, { headers: { Authorization: `Basic ${auth}`, Accept: "application/atom+xml" }, signal: ctrl ? ctrl.signal : undefined });
+    const text = await resp.text();
+    return { ok: resp.ok, status: resp.status, text };
+  })().catch(err => ({ ok: false, status: 0, text: (err && err.name === "AbortError") ? `no answer from Acumatica in ${Math.round(limit / 1000)}s` : `request failed: ${(err && err.message) || err}`, timedOut: !!(err && err.name === "AbortError") }));
+  try { return await Promise.race([call, timedOut]); } finally { clearTimeout(timer); }
 }
 
 // Pull one date window, page by page. onPage(rows) is awaited per page.
 // Returns { ok, rows, pages, form } or { ok:false, error }.
-async function pullWindow({ e, fromIso, toIso, dateField, form, map, onPage, deadlineAt, log, fetchImpl, top }) {
+async function pullWindow({ e, fromIso, toIso, dateField, form, map, onPage, deadlineAt, shouldStop, log, fetchImpl, top, startSkip, requestTimeoutMs }) {
   const base = giBaseUrl(e);
   const forms = form ? [form] : ["datetime", "datetimeoffset"];
+  const size = top || PAGE_SIZE;
   let usedForm = null, total = 0, pages = 0, fieldMap = map || null, tagNames = null, types = {};
-  for (let skip = 0, page = 0; page < MAX_PAGES_PER_WINDOW; page++, skip += (top || PAGE_SIZE)) {
-    if (deadlineAt && Date.now() > deadlineAt) return { ok: false, error: "deadline", rows: total, pages, form: usedForm, map: fieldMap };
+  // nextSkip on a stopped return = the first page NOT stored yet, so the
+  // next run picks up at that page instead of redoing the window.
+  for (let skip = Math.max(0, Number(startSkip) || 0), page = 0; page < MAX_PAGES_PER_WINDOW; page++, skip += size) {
+    if ((deadlineAt && Date.now() > deadlineAt) || (shouldStop && shouldStop())) return { ok: false, error: "deadline", rows: total, pages, form: usedForm, map: fieldMap, nextSkip: skip };
     let res = null, lastErr = "";
     for (const f of (usedForm ? [usedForm] : forms)) {
-      const qs = [`$top=${top || PAGE_SIZE}`, `$skip=${skip}`, `$filter=${encodeURIComponent(windowFilter(dateField, fromIso, toIso, f))}`];
-      const r = await fetchPage(`${base}?${qs.join("&")}`, e, fetchImpl);
+      const qs = [`$top=${size}`, `$skip=${skip}`, `$filter=${encodeURIComponent(windowFilter(dateField, fromIso, toIso, f))}`];
+      const r = await fetchPage(`${base}?${qs.join("&")}`, e, fetchImpl, requestTimeoutMs);
       if (r.ok) { res = r; usedForm = f; break; }
-      lastErr = `HTTP ${r.status} (filter form ${f}): ${r.text.slice(0, 300).replace(/\s+/g, " ")}`;
+      lastErr = r.timedOut ? `${r.text} (${fromIso}..${toIso}, row ${skip})` : `HTTP ${r.status} (filter form ${f}): ${r.text.slice(0, 300).replace(/\s+/g, " ")}`;
       log(`window ${fromIso}..${toIso} page ${page} failed — ${lastErr}`);
+      if (r.timedOut) break;   // a slow feed is not a filter-syntax problem; do not burn another timeout on the other form
     }
-    if (!res) return { ok: false, error: lastErr || "fetch failed", rows: total, pages, form: usedForm, map: fieldMap };
+    if (!res) return { ok: false, error: lastErr || "fetch failed", rows: total, pages, form: usedForm, map: fieldMap, nextSkip: skip };
     const entries = splitEntries(res.text);
     pages++;
     const parsed = entries.map(parseEntry);
@@ -289,7 +310,7 @@ async function pullWindow({ e, fromIso, toIso, dateField, form, map, onPage, dea
     for (const p of parsed) { const r = normalizeRow(p.fields, fieldMap || {}); if (r) rows.push(r); }
     total += rows.length;
     if (rows.length && onPage) await onPage(rows, parsed);
-    if (entries.length < (top || PAGE_SIZE)) break;
+    if (entries.length < size) break;
   }
   return { ok: true, rows: total, pages, form: usedForm, map: fieldMap, tagNames, types };
 }
@@ -297,9 +318,9 @@ async function pullWindow({ e, fromIso, toIso, dateField, form, map, onPage, dea
 // One unfiltered row: learn what this GI calls its columns BEFORE the
 // first dated pull, so the $filter is written against the real name of
 // the date column instead of a guess.
-async function discoverMap(e, fetchImpl) {
-  const r = await fetchPage(`${giBaseUrl(e)}?$top=1`, e, fetchImpl);
-  if (!r.ok) return { ok: false, error: `HTTP ${r.status} from the GI: ${r.text.slice(0, 300).replace(/\s+/g, " ")}` };
+async function discoverMap(e, fetchImpl, timeoutMs) {
+  const r = await fetchPage(`${giBaseUrl(e)}?$top=1`, e, fetchImpl, timeoutMs);
+  if (!r.ok) return { ok: false, error: r.timedOut ? r.text : `HTTP ${r.status} from the GI: ${r.text.slice(0, 300).replace(/\s+/g, " ")}` };
   const entries = splitEntries(r.text);
   if (!entries.length) return { ok: false, error: "the GI answered with no rows" };
   const p = parseEntry(entries[0]);
@@ -414,7 +435,7 @@ async function runInvWatchSync(opts) {
   if (!sync.flagSince) sync.flagSince = addDaysIso(todayIso, -cfg.flagLookbackDays);
   if (!sync.fieldMap) {
     let d;
-    try { d = await discoverMap(e, o.fetchImpl); } catch (err) { return bail("discover", (err && err.message) || String(err)); }
+    try { d = await discoverMap(e, o.fetchImpl, o.requestTimeoutMs); } catch (err) { return bail("discover", (err && err.message) || String(err)); }
     if (!d.ok) return bail("discover", d.error);
     sync.fieldMap = d.map;
     log(`field map: ${JSON.stringify(d.map)}${d.missing.length ? ` — not found: ${d.missing.join(", ")}` : ""}`);
@@ -426,8 +447,9 @@ async function runInvWatchSync(opts) {
     rowsWritten += await upsertRows(supa, rows, log);
     for (const r of rows) if (r.tran_date >= sync.flagSince && isCandidate(r, holdSet)) touched.add(r.pn);
   };
-  const pull = async (fromIso, toIso) => {
-    const r = await pullWindow({ e, fromIso, toIso, dateField, form: sync.filterForm, map: sync.fieldMap, onPage, deadlineAt: o.deadlineAt, log, fetchImpl: o.fetchImpl });
+  const pageSize = Math.max(1, Math.min(1000, Number(o.pageSize || e.INV_WATCH_PAGE_SIZE) || PAGE_SIZE));
+  const pull = async (fromIso, toIso, startSkip) => {
+    const r = await pullWindow({ e, fromIso, toIso, dateField, form: sync.filterForm, map: sync.fieldMap, onPage, deadlineAt: o.deadlineAt, shouldStop: o.shouldStop, log, fetchImpl: o.fetchImpl, top: pageSize, startSkip, requestTimeoutMs: o.requestTimeoutMs });
     pages += r.pages || 0;
     if (r.form) sync.filterForm = r.form;
     if (r.map) sync.fieldMap = r.map;
@@ -439,17 +461,20 @@ async function runInvWatchSync(opts) {
     if (!sync.backfillDone) {
       mode = "backfill";
       let cur = sync.backfillNext || cfg.historyStart;
+      let startSkip = Number(sync.backfillSkip) || 0;
       while (cur < tomorrow) {
-        const end = nextMonthIso(cur) < tomorrow ? nextMonthIso(cur) : tomorrow;
-        const r = await pull(cur, end);
+        const step = addDaysIso(cur, BACKFILL_WINDOW_DAYS);
+        const end = step < tomorrow ? step : tomorrow;
+        const r = await pull(cur, end, startSkip);
         if (!r.ok) {
-          sync.backfillNext = cur;
+          // Save the week AND the page inside it, so no run ever repeats work.
+          sync.backfillNext = cur; sync.backfillSkip = Number(r.nextSkip) || 0;
           await saveSyncState(supa, sync);
-          if (r.error === "deadline") { await _beat(supa, HB, `backfill in progress: loaded through ${cur}, ${rowsWritten} rows this run`, log); return { ok: true, mode, partial: true, through: cur, rowsWritten, pages }; }
+          if (r.error === "deadline") { await _beat(supa, HB, `first load in progress: through ${cur}, ${rowsWritten} lines this run`, log); return { ok: true, mode, partial: true, through: cur, rowsWritten, pages }; }
           return bail("backfill", `${cur}..${end}: ${r.error}`);
         }
         log(`backfill ${cur}..${end}: ${r.rows} rows`);
-        cur = end; sync.backfillNext = cur;
+        cur = end; startSkip = 0; sync.backfillNext = cur; sync.backfillSkip = 0;
         await saveSyncState(supa, sync);
       }
       sync.backfillDone = true; backfillJustFinished = true;
@@ -488,9 +513,10 @@ async function probe(e, fetchImpl) {
   const log = () => {};
   const todayIso = new Date().toISOString().slice(0, 10);
   const got = [];
-  const disc = await discoverMap(e, fetchImpl);
+  // The probe runs inside an ordinary function (about 10 s on some plans, 26 s at most), so each request gets 8 s.
+  const disc = await discoverMap(e, fetchImpl, 8000);
   if (!disc.ok) return { ok: false, error: disc.error, columnsSeen: disc.tagNames || null };
-  const r = await pullWindow({ e, fromIso: addDaysIso(todayIso, -3), toIso: addDaysIso(todayIso, 1), dateField: disc.map.date, map: disc.map, onPage: async (rows) => { got.push(...rows); }, log, fetchImpl, top: 200 });
+  const r = await pullWindow({ e, fromIso: addDaysIso(todayIso, -3), toIso: addDaysIso(todayIso, 1), dateField: disc.map.date, map: disc.map, onPage: async (rows) => { got.push(...rows); }, log, fetchImpl, top: 200, requestTimeoutMs: 12000 });
   if (!r.ok) return { ok: false, error: r.error, columnsSeen: disc.tagNames };
   r.tagNames = disc.tagNames; r.types = disc.types;
   const cfg = configFromEnv(e, {});

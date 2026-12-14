@@ -25,7 +25,7 @@ Changed: one sidebar button and two script tags in `index.html`, one schedule st
    - every field in `fieldMap` is filled and `notFound` is empty or harmless;
    - `docTypes` shows adjustments and transfers under names the engine reads (`kinds` has `adjustment` and `transfer`);
    - `transfersSample` shows either a To Location on the out-line or a second in-line.
-4. **Press Sync now.** This turns the sync on and starts the first load: about 325k lines, two or three runs. The tab shows how far it has loaded. After that it runs every 15 minutes.
+4. **Press Sync now.** This turns the sync on and starts the first load: about 325k lines, one week at a time. How many runs it takes depends on how fast the GI answers; the tab shows how far it has loaded, and a run that is cut short picks up at the same page. After that it runs every 15 minutes. If the GI answers slowly, set `INV_WATCH_PAGE_SIZE` lower (default 1000).
 5. **Set Send to** on the tab to the inventory address.
 6. **Acceptance check** before any email goes to inventory. Compare the tab against the manual digs:
 
@@ -41,6 +41,8 @@ Changed: one sidebar button and two script tags in `index.html`, one schedule st
    Flags are only opened for the last 30 days, so for older documents open the part's flag drawer and read the totals and ledger, or query `inv_transactions` for the part.
 
 ## Known limits
+
+- **The GI is heavy.** Its screen cannot produce a record count, and a test call to its OData feed from a signed-in browser got no answer in 150 seconds on 12/14. That may be how the browser session authenticates rather than the feed itself, but the first Sync now is the real test. Every request has a 100-second limit and a stopped run leaves its reason on the tab.
 
 - **History starts 1/1/2026** until the GI's date filter is pushed back to go-live. Every verdict is marked low confidence with "History incomplete" until `INV_WATCH_HISTORY_COMPLETE=1` is set (and `INV_WATCH_HISTORY_START` to the new date before the first sync).
 - **Production order materials (GI641759) are not synced yet.** "Used, not recorded" is called from repeat adjust-outs, not from built-versus-issued.
