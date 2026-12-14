@@ -36,8 +36,8 @@
 //
 // ISOLATION CONTRACT
 //   - Writes ONLY inv_transactions, inv_watch_flags, inv_watch_state,
-//     its own sync_heartbeats row ("inv-watch-sync"), and one audit row
-//     per run that changed something.
+//     inv_watch_inbox (marks rows processed), its own sync_heartbeats row
+//     ("inv-watch-sync"), and one audit row per run that changed something.
 //   - READS parts (cost only). Touches no other table.
 //   - Never writes to Acumatica. Never writes on-hand.
 //
@@ -55,6 +55,7 @@
 const { createClient } = require("@supabase/supabase-js");
 const { beat: _beat, fail: _fail, guard: _guard } = require("./_heartbeat.js");
 const Engine = require("../../lib/inv-watch-engine.js");
+const { _applyOp: applyFlagOp } = require("./inv-watch-write.js");
 
 const HB = "inv-watch-sync";
 const BACKGROUND_FN = "inv-watch-sync-background";
@@ -204,6 +205,7 @@ function configFromEnv(e, stateCfg) {
     historyStart: s.historyStart || e.INV_WATCH_HISTORY_START || "2026-01-01",
     historyComplete: s.historyComplete != null ? !!s.historyComplete : String(e.INV_WATCH_HISTORY_COMPLETE || "") === "1",
     flagLookbackDays: Number(s.flagLookbackDays ?? e.INV_WATCH_FLAG_LOOKBACK_DAYS ?? 30),
+    digestMax: Number(s.digestMax ?? e.INV_WATCH_DIGEST_MAX ?? 10),
     // Finished units and other do-not-order items are adjusted for sales and
     // RMA paperwork, not stock accuracy. Flags open only for parts the
     // planner buys or builds with.
@@ -446,6 +448,80 @@ async function flagPass({ supa, pns, cfg, flagSince, deadlineAt, log }) {
   return { parts: done, of: pns.length, inserted, updated, closed, skipped };
 }
 
+/* ---------------- inbox + daily email ---------------- */
+
+// INBOX. The scheduled Claude task that sends the daily email and reads
+// inventory's replies never edits a flag. It only INSERTS rows into
+// inv_watch_inbox, and this function applies them through the same
+// rules the tab uses (inv-watch-write applyOp): a reason is required to
+// answer, a closed flag is not touched, reason + fix closes.
+//   action 'emailed'   flag_key            the flag went out in an email
+//   action 'followup'  flag_key            it went out again
+//   action 'answer'    flag_key, text      inventory's reason, their words
+// Other actions (the task's own bookkeeping) are left alone.
+async function processInbox(supa, log) {
+  const { data, error } = await supa.from("inv_watch_inbox").select("*").is("processed_at", null).in("action", ["emailed", "followup", "answer"]).order("id", { ascending: true }).limit(500);
+  if (error) { log(`inbox read failed: ${error.message}`); return { applied: 0, failed: 0, error: error.message }; }
+  let applied = 0, failed = 0;
+  for (const r of data || []) {
+    const by = String(r.by || "daily email").slice(0, 80);
+    let res;
+    if (r.action === "answer") res = await applyFlagOp(supa, { op: "answer", key: r.flag_key, reason: r.text, by }, {});
+    else res = await applyFlagOp(supa, { op: "emailed", keys: [r.flag_key], by, followUp: r.action === "followup" }, {});
+    const ok = !!(res && res.ok) && (r.action === "answer" || res.updated > 0);
+    if (ok) applied++; else failed++;
+    const { error: uErr } = await supa.from("inv_watch_inbox").update({ processed_at: new Date().toISOString(), result: ok ? (res.status || "ok") : `not applied: ${(res && res.error) || "flag closed or not found"}` }).eq("id", r.id);
+    if (uErr) log(`inbox row ${r.id} could not be marked: ${uErr.message}`);
+  }
+  if (applied || failed) log(`inbox: ${applied} applied, ${failed} not applied`);
+  return { applied, failed };
+}
+
+function easternParts(now) {
+  const f = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hour12: false });
+  const p = Object.fromEntries(f.formatToParts(now).map(x => [x.type, x.value]));
+  return { iso: `${p.year}-${p.month}-${p.day}`, hour: Number(p.hour) % 24 };
+}
+
+// DAILY EMAIL. Rebuilt on every run and stored whole in inv_watch_state
+// 'digest', so whatever sends it (the scheduled task, or a mailbox added
+// later) copies tested wording instead of composing its own.
+async function buildDigestState(supa, cfg, contacts, log, now) {
+  const all = [];
+  for (let from = 0; from < 20000; from += 1000) {
+    const { data, error } = await supa.from("inv_watch_flags").select("*").neq("status", "closed").order("key", { ascending: true }).range(from, from + 999);
+    if (error) throw new Error(`inv_watch_flags read failed: ${error.message}`);
+    all.push(...(data || []));
+    if (!data || data.length < 1000) break;
+  }
+  const pns = [...new Set(all.map(f => f.pn))];
+  const coverByPn = {};
+  for (let i = 0; i < pns.length; i += 200) {
+    const { data, error } = await supa.from("parts").select("pn, data").in("pn", pns.slice(i, i + 200));
+    if (error) throw new Error(`parts read failed: ${error.message}`);
+    for (const r of data || []) {
+      const onHand = Number(r.data && r.data.onHand), daily = Number(r.data && r.data.daily);
+      if (Number.isFinite(onHand) && Number.isFinite(daily) && daily > 0) coverByPn[r.pn] = onHand / daily;
+    }
+  }
+  const et = easternParts(now || new Date());
+  const pick = Engine.pickDigest(all, { cfg, todayIso: et.iso, coverByPn, max: cfg.digestMax || 10 });
+  // The email is read in Eastern time: greeting and "today" follow that clock.
+  const [y, m, d] = et.iso.split("-").map(Number);
+  const asEastern = new Date(y, m - 1, d, et.hour, 0, 0);
+  const mail = Engine.buildDigest(pick, { now: asEastern });
+  const digest = {
+    date: et.iso, builtAt: (now || new Date()).toISOString(),
+    to: (contacts && contacts.to) || [], cc: (contacts && contacts.cc) || [],
+    subject: mail.subject, body: mail.body, lines: mail.lines, count: mail.count,
+    counts: { fresh: pick.fresh.length, followUps: pick.followUps.length, notFixed: pick.notFixed.length, forOwner: pick.forOwner.length, open: all.length },
+    forOwner: pick.forOwner.slice(0, 25).map(f => ({ key: f.key, pn: f.pn, ref_nbr: f.ref_nbr, qty: f.qty, verdict: f.verdict, followup_count: f.followup_count, emailed_at: f.emailed_at })),
+  };
+  const { error } = await supa.from("inv_watch_state").upsert({ key: "digest", data: digest, updated_at: digest.builtAt });
+  if (error) throw new Error(`digest write failed: ${error.message}`);
+  return digest;
+}
+
 /* ---------------- the runner ---------------- */
 
 async function runInvWatchSync(opts) {
@@ -581,8 +657,20 @@ async function runLeased({ o, e, log, supa, t0, bail, state, sync }) {
     sync.pendingPns = queue.filter(pn => !doneSet.has(pn));
     fp.waiting = sync.pendingPns.length;
 
+    // Replies and sent-marks recorded by the daily-email task, then today's email.
+    let inbox = { applied: 0, failed: 0 }, digestCount = null;
+    try {
+      inbox = await processInbox(supa, log);
+      const dg = await buildDigestState(supa, cfg, state.config && state.config.contacts, log, o.now);
+      digestCount = dg.counts;
+    } catch (err) {
+      // The flags are already saved; a digest problem must not fail the sync.
+      log(`inbox/digest step failed: ${(err && err.message) || err}`);
+      inbox.error = (err && err.message) || String(err);
+    }
+
     sync.lastRunAt = new Date().toISOString();
-    sync.lastRun = { mode, rowsWritten, newLines, pages, flags: fp, ms: Date.now() - t0 };
+    sync.lastRun = { mode, rowsWritten, newLines, pages, flags: fp, inbox, digest: digestCount, ms: Date.now() - t0 };
     await saveSyncState(supa, sync);
     if (fp.inserted > 0 || fp.closed > 0 || mode === "backfill") {
       const auditId = `audit_inv_watch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -662,4 +750,4 @@ exports.handler = _guard(HB, async (event) => {
 exports._runInvWatchSync = runInvWatchSync;
 exports._clientFromEnv = clientFromEnv;
 exports._probe = probe;
-exports._internals = { discoverMap, parseEntry, splitEntries, detectFieldMap, normalizeRow, windowFilter, planFlags, configFromEnv, pullWindow, probe, nextMonthIso, addDaysIso, FIELD_CANDIDATES, REQUIRED };
+exports._internals = { processInbox, buildDigestState, easternParts, discoverMap, parseEntry, splitEntries, detectFieldMap, normalizeRow, windowFilter, planFlags, configFromEnv, pullWindow, probe, nextMonthIso, addDaysIso, FIELD_CANDIDATES, REQUIRED };

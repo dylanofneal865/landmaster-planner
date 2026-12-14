@@ -101,7 +101,7 @@ test("stock moved to hold a few days after its receipt, with no adjustments, rea
   assert.ok(h.evidence.whereToLook.includes("RMSTOR-LM"));
   assert.ok(h.evidence.whereToLook.includes("RECEIVING"));
   const e = W.emailFor(h, { now: NOW });
-  assert.match(e.body, /^Good afternoon,\n\n172 of 18175 went to INVHOLD on 11\/17 on WIR000040984\. 170 came in on RC000006213, so these are here somewhere\./);
+  assert.match(e.body, /^Good afternoon,\n\nThis is an automated message\. Our system flagged the item below and needs a reason for it\.\n\n172 of 18175 went to INVHOLD on 11\/17 on WIR000040984\. 170 came in on RC000006213, so these are here somewhere\./);
   assert.match(e.body, /let me know why they were moved\?\n\nThank you,$/);
 });
 
@@ -324,4 +324,40 @@ test("every generated email follows the wording rules", () => {
   assert.deepEqual(W.emailViolations(all.body), []);
   assert.match(all.body, /^Good morning,/);
   assert.match(all.body, /adjusted out at LM0102 today on WIA3/);
+});
+
+test("every email opens by saying it is automated, and still passes the wording rules", () => {
+  const f = { key: "K", pn: "18175", ref_nbr: "WIR000040984", trigger: "HOLD_IN", verdict: W.VERDICTS.NEVER_THERE, qty: 172, value: 500, tran_date: "2026-12-01", location: "INVHOLD",
+    from_location: "LM0404", created_by: "JMyers", split: { unbacked: 145, backed: 27 }, evidence: {} };
+  const now = new Date(2026, 11, 14, 8, 0, 0);
+  for (const m of [W.emailFor(f, { now }), W.emailFor(f, { now, followUp: true }), W.emailForList([f, f], { now }), W.buildDigest({ fresh: [f], followUps: [f], notFixed: [f] }, { now })]) {
+    assert.match(m.body, /^Good morning,\n\nThis is an automated message\./);
+    assert.deepEqual(W.emailViolations(m.body), [], m.body);
+  }
+  const d = W.buildDigest({ fresh: [f], followUps: [], notFixed: [f] }, { now });
+  assert.equal(d.subject, "Adjustments and hold moves to look into - 12/14");
+  assert.deepEqual(d.lines.map(l => [l.n, l.section]), [[1, "fresh"], [2, "notFixed"]]);
+  assert.ok(d.body.includes("WIR000040984"));
+});
+
+test("picking the daily email: new first by cover, follow-ups after 3 workdays, weekly re-ask, two strikes go to purchasing", () => {
+  const today = "2026-12-14";   // Monday
+  const fl = (o) => Object.assign({ key: "k", pn: "P", status: "open", value: 100, followup_count: 0, verdict: W.VERDICTS.NEVER_THERE }, o);
+  const flags = [
+    fl({ key: "n1", pn: "LOW", value: 60 }), fl({ key: "n2", pn: "HIGH", value: 5000 }),
+    fl({ key: "fixed", fixed_at: "2026-12-10T00:00:00Z" }),
+    fl({ key: "bom", verdict: W.VERDICTS.USED_NOT_RECORDED }),
+    fl({ key: "f_due", status: "emailed", emailed_at: "2026-12-09T12:00:00Z" }),      // Wed -> Mon = 3 workdays
+    fl({ key: "f_notyet", status: "emailed", emailed_at: "2026-12-10T12:00:00Z" }),   // Thu -> Mon = 2 workdays
+    fl({ key: "f_twice", status: "emailed", emailed_at: "2026-12-01T12:00:00Z", followup_count: 2 }),
+    fl({ key: "a_due", status: "answered", reason: "r", answered_at: "2026-12-07T12:00:00Z", emailed_at: "2026-12-01T12:00:00Z" }),
+    fl({ key: "a_reasked", status: "answered", reason: "r", answered_at: "2026-11-20T12:00:00Z", emailed_at: "2026-12-10T12:00:00Z" }),
+    fl({ key: "closed", status: "closed" }),
+  ];
+  const p = W.pickDigest(flags, { todayIso: today, coverByPn: { LOW: 1.5, HIGH: 40 } });
+  assert.deepEqual(p.fresh.map(f => f.key), ["n1", "n2"]);
+  assert.deepEqual(p.followUps.map(f => f.key), ["f_due"]);
+  assert.deepEqual(p.notFixed.map(f => f.key), ["a_due"]);
+  assert.deepEqual(p.forOwner.map(f => f.key).sort(), ["bom", "f_twice"]);
+  assert.equal(W.pickDigest(Array.from({ length: 30 }, (_, i) => fl({ key: "x" + i })), { todayIso: today }).fresh.length, 10);
 });

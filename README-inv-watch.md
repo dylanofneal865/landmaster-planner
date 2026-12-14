@@ -72,3 +72,33 @@ Checked against the manual digs by running the engine over each part's real line
 ```
 NODE_PATH=<folder with @supabase/supabase-js> node --test test/*.test.js
 ```
+
+## Daily email (automated)
+
+The sync builds the day's email on every run and stores it whole in
+`inv_watch_state` key `digest` (subject, body, addresses, and the flag
+behind each numbered line). It picks:
+
+- up to 10 new flags, fewest days of cover first, then dollars
+- flags sent 3+ workdays ago with no reason back (follow-up, at most two)
+- flags answered a week ago that Acumatica still shows (asked again weekly)
+
+After two follow-ups with no reason, a flag stops going to inventory and
+is listed for purchasing instead (`digest.forOwner`).
+
+Whatever sends the email (a scheduled Claude task today) never edits a
+flag. It only inserts rows into `inv_watch_inbox`:
+
+| action | meaning |
+|---|---|
+| `emailed` | the flag went out in the daily email |
+| `followup` | it went out again |
+| `answer` | inventory's reason, in their words (`text`) |
+| `digest_drafted`, `digest_sent`, `reply_seen` | the task's own bookkeeping; the sync leaves these alone |
+
+The sync applies `emailed` / `followup` / `answer` through the same rules
+as the tab: a reason is required, a closed flag is not touched, and a
+flag closes only when it has a reason and Acumatica shows the fix.
+
+The addresses come from Send to / CC on the tab (stored in
+`inv_watch_state.config.contacts`).

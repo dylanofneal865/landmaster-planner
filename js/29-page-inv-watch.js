@@ -40,7 +40,9 @@ function _iwTodayIso() { const d = new Date(); return `${d.getFullYear()}-${Stri
 function _iwBy() { return (typeof _ccName === "function" && _ccName()) || "planner"; }
 function _iwCfg() { return Object.assign({}, IW_STATE.config || {}); }
 function _iwContacts() {
-  const s = (typeof DB !== "undefined" && DB && DB.settings && DB.settings.invWatch) || {};
+  const local = (typeof DB !== "undefined" && DB && DB.settings && DB.settings.invWatch) || {};
+  const shared = (IW_STATE.config && IW_STATE.config.contacts) || {};
+  const s = ((local.to && local.to.length) || (local.cc && local.cc.length)) ? local : shared;
   const list = (v) => (Array.isArray(v) ? v : String(v || "").split(/[;,]/)).map(x => String(x || "").trim()).filter(Boolean);
   return { to: list(s.to), cc: list(s.cc) };
 }
@@ -51,7 +53,10 @@ function _iwSetContacts(field, value) {
   DB.settings.invWatch = cur;
   if (typeof saveDB === "function") { try { saveDB(); } catch (_) {} }
   if (typeof _pushSettings === "function") { try { _pushSettings(); } catch (_) {} }
-  showToast("Inventory contacts saved", "ok");
+  // The daily email reads its addresses from the watch's own config.
+  _iwPost([{ op: "setConfig", config: { contacts: { to: cur.to || [], cc: cur.cc || [] } } }])
+    .then(() => { IW_STATE.config = Object.assign({}, IW_STATE.config, { contacts: { to: cur.to || [], cc: cur.cc || [] } }); showToast("Inventory contacts saved", "ok"); })
+    .catch(err => showToast(`Saved here, but the daily email did not get it: ${err.message}`, "warn"));
 }
 
 /* ---------------- data ---------------- */
