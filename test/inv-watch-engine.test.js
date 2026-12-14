@@ -56,35 +56,38 @@ test("18362-2: WIA00001929 added 132 at LM0301 with no receipt behind it", () =>
   assert.equal(h.from_location, "LM0301");
 });
 
-test("18328: 45 received, 81 added by CIA00000896 and CIA00001960, 27 moved to INVHOLD", () => {
+test("18328: 81 added by CIA00000896 and CIA00001960, 27 moved from the line to INVHOLD", () => {
+  // Live data 12/14/2026: +68 at LM0407 (4/30), +13 at LM0403 (10/7), -48 in January,
+  // WIR000039381 moved 27 RMSTOR-LM -> INVHOLD on 11/2. Rack-to-line moves filled in.
   const pn = "18328";
   const L = [
-    line(pn, { ref_nbr: "GOLIVE1", doc_type: "Receipt", tran_date: "2026-01-05", qty: 30, direction: 1, location: "LM0402" }),
-    line(pn, { ref_nbr: "GOLIVE1R", doc_type: "Issue", tran_date: "2026-01-06", qty: 30, direction: -1, location: "LM0402" }),
     poRc(pn, "RC000002000", "2026-02-10", 45), poRc(pn, "RC000002001", "2026-02-11", 45),
     line(pn, { ref_nbr: "RT000000010", po_receipt: "RT000000010", doc_type: "Issue", source_module: "PO", tran_date: "2026-02-12", qty: 45, direction: -1, location: "RECEIVING" }),
-    adj(pn, "CIA00000896", "2026-04-30", 68, "LM0407", { reason_code: "INADJUST" }),
+    ...move2(pn, "WIR000010000", "2026-02-13", 45, "RECEIVING", "RMSTOR-LM"),
+    adj(pn, "CIA00000896", "2026-04-30", 68, "LM0407"),
+    ...move2(pn, "WIR000020000", "2026-05-02", 68, "LM0407", "RMSTOR-LM"),
     backflush(pn, "WIN0002", "2026-08-20", 60),
-    adj(pn, "CIA00001960", "2026-10-07", 13, "LM0403", { reason_code: "INADJUST" }),
+    adj(pn, "CIA00001960", "2026-10-07", 13, "LM0403"),
+    ...move2(pn, "WIR000035000", "2026-10-08", 13, "LM0403", "RMSTOR-LM"),
     backflush(pn, "WIN0003", "2026-10-20", 27),
-    ...move2(pn, "WIR000039381", "2026-11-02", 27, "LM0414", "INVHOLD"),
+    ...move2(pn, "WIR000039381", "2026-11-02", 27, "RMSTOR-LM", "INVHOLD"),
   ];
-  const t = W.ledger(L, CFG).receivedPo;
-  assert.equal(t, 45, "duplicate receipt nets out against its return");
+  assert.equal(W.ledger(L, CFG).receivedPo, 45, "duplicate receipt nets out against its return");
   const a1 = run(L, "CIA00000896::18328::ADJ");
   assert.equal(a1.verdict, "NEVER THERE");
   assert.equal(a1.split.unbacked, 68);
-  const a2 = run(L, "CIA00001960::18328::ADJ");
-  assert.equal(a2.verdict, "NEVER THERE");
+  assert.equal(run(L, "CIA00001960::18328::ADJ").verdict, "NEVER THERE");
   const h = run(L, "WIR000039381::18328::HOLD");
   assert.equal(h.qty, 27, "two-row transfer counted once");
+  assert.equal(h.from_location, "RMSTOR-LM");
   assert.equal(h.verdict, "NEVER THERE");
-  assert.equal(h.split.unbacked, 27);
+  assert.equal(h.split.unbacked, 27, "the unbacked stock travelled rack -> line -> hold");
   assert.equal(h.evidence.totals.adjIn, 81);
   assert.equal(h.evidence.totals.ledgerOnHand, 39);        // 27 in hold + 12 at the line, as the dig found
+  assert.equal(W.findTriggers(L, CFG).filter(t => t.type === "HOLD_IN").length, 1, "rack-to-line moves are not triggers");
 });
 
-test("18175: WIR000040984 moved 172 to INVHOLD; RC000006213 was 170", () => {
+test("stock moved to hold a few days after its receipt, with no adjustments, reads as real (the shape first assumed for 18175)", () => {
   const pn = "18175";
   const L = [
     poRc(pn, "RC000005000", "2026-06-01", 300), backflush(pn, "WIN0004", "2026-10-30", 185),
@@ -102,23 +105,70 @@ test("18175: WIR000040984 moved 172 to INVHOLD; RC000006213 was 170", () => {
   assert.match(e.body, /let me know why they were moved\?\n\nThank you,$/);
 });
 
-test("18199-2: 44 moved to INVHOLD; 26 real (rack LM0101), 18 from a July count problem", () => {
+test("18199-2: 26 moved LM0101 -> INVHOLD by JMyers are covered by receipts, and fixed once moved back", () => {
+  // Live data 12/14/2026: no net adjustments on this part; WIR000042277 moved 26 on 11/30.
   const pn = "18199-2";
   const L = [
-    poRc(pn, "RC000007000", "2026-05-05", 200), backflush(pn, "WIN0005", "2026-07-01", 120),
-    adj(pn, "CIA00001200", "2026-07-14", 18, "LM0205", { pi_ref: "PI000123" }),
-    backflush(pn, "WIN0006", "2026-11-20", 18),
-    move1(pn, "WIT0000500", "2026-11-25", 26, "RMSTOR-LM", "LM0101", "CPurner"),
-    move1(pn, "WIR000041500", "2026-11-30", 44, "LM0101", "INVHOLD", "JMyers"),
+    poRc(pn, "RC000007912", "2026-09-03", 100), ...move2(pn, "WIR000032000", "2026-09-04", 100, "RECEIVING", "LM0101"),
+    backflush(pn, "WIN0005", "2026-11-20", 40),
+    ...move2(pn, "WIR000042277", "2026-11-30", 26, "LM0101", "INVHOLD", "JMyers"),
   ];
-  const a = run(L, "CIA00001200::18199-2::ADJ");
-  assert.equal(a.verdict, "NEVER THERE", "a count reference alone does not clear stock above max possible");
-  const h = run(L, "WIR000041500::18199-2::HOLD");
-  assert.equal(h.verdict, "NEVER THERE");
-  assert.deepEqual(h.split, { unbacked: 18, backed: 26 });
+  const h = run(L, "WIR000042277::18199-2::HOLD");
+  assert.equal(h.verdict, "SHOULD BE HERE");
+  assert.deepEqual(h.split, { unbacked: 0, backed: 26 });
   assert.equal(h.created_by, "JMyers");
   assert.ok(h.evidence.whereToLook.includes("LM0101"));
+  assert.equal(W.checkFixed(h, L, CFG).fixed, false);
+  const back = L.concat(move2(pn, "WIR000043000", "2026-12-03", 26, "INVHOLD", "LM0101"));
+  assert.equal(W.checkFixed(h, back, CFG).fixed, true);
+});
+
+test("a hold move that mixes unbacked and real stock is split, and the email says so", () => {
+  const pn = "P20";
+  const L = [
+    poRc(pn, "RC000007000", "2026-05-05", 200), ...move2(pn, "WIR1", "2026-05-06", 200, "RECEIVING", "LM0101"),
+    backflush(pn, "WIN5", "2026-07-01", 120),                                 // from the line; LM0101 untouched
+    adj(pn, "CIA00001200", "2026-07-14", 18, "LM0101", { pi_ref: "PI000123" }),
+    ...move2(pn, "WIR000041500", "2026-11-30", 44, "LM0101", "INVHOLD", "JMyers"),
+  ];
+  assert.equal(run(L, "CIA00001200::P20::ADJ").verdict, "NEVER THERE", "a count reference alone does not clear stock above max possible");
+  const h = run(L, "WIR000041500::P20::HOLD");
+  assert.equal(h.verdict, "NEVER THERE");
+  assert.deepEqual(h.split, { unbacked: 18, backed: 26 });
+  assert.ok(h.evidence.lines.some(x => /keyed at this same rack: CIA00001200/.test(x)));
   assert.match(W.emailFor(h, { now: NOW }).body, /18 of these trace back to adjustments with no receipt behind them, and 26 are covered by receipts\./);
+});
+
+test("unbacked stock keyed at one rack is not blamed on a hold move from another rack", () => {
+  const pn = "P21";
+  const L = [
+    poRc(pn, "RC1", "2026-09-01", 300), ...move2(pn, "WIR1", "2026-09-02", 300, "RECEIVING", "LM0312"),
+    adj(pn, "WIA00001929", "2026-10-13", 132, "LM0301"),
+    ...move2(pn, "WIR000039670", "2026-11-04", 16, "LM0312", "INVHOLD"),
+    ...move2(pn, "WIR000039708", "2026-11-04", 132, "LM0301", "INVHOLD"),
+  ];
+  const a = run(L, "WIR000039670::P21::HOLD");
+  assert.equal(a.verdict, "SHOULD BE HERE");
+  assert.ok(a.evidence.lines.some(x => /none of it traces to LM0312/.test(x)));
+  const b = run(L, "WIR000039708::P21::HOLD");
+  assert.equal(b.verdict, "NEVER THERE"); assert.equal(b.split.unbacked, 132);
+});
+
+test("a hold-to-hold move (LMHOLD -> INVHOLD) is not a trigger and does not count as leaving hold", () => {
+  const pn = "P22";
+  const L = [
+    poRc(pn, "RC1", "2026-08-01", 100), ...move2(pn, "WIR1", "2026-08-02", 100, "RECEIVING", "LM0101"),
+    ...move2(pn, "WIR000030386", "2026-08-21", 60, "LM0101", "LMHOLD"),
+    ...move2(pn, "WIR000033837", "2026-09-18", 60, "LMHOLD", "INVHOLD"),
+  ];
+  const t = W.findTriggers(L, CFG);
+  assert.deepEqual(t.map(x => x.key), ["WIR000030386::P22::HOLD"]);
+  const h = run(L, "WIR000030386::P22::HOLD");
+  const fx = W.checkFixed(h, L, CFG);
+  assert.equal(fx.fixed, false); assert.equal(fx.leftHold, 0);
+  assert.equal(W.ledger(L, CFG).holdBalance, 60);
+  // An adjust-out AT the hold location does take it out of hold.
+  assert.equal(W.checkFixed(h, L.concat([adj(pn, "CIA9", "2026-10-01", -60, "INVHOLD")]), CFG).fixed, true);
 });
 
 test("19797: 13 in INVHOLD, about 4 real", () => {
