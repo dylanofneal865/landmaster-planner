@@ -393,6 +393,8 @@ test("every email opens by saying it is automated, and still passes the wording 
   const d = W.buildDigest({ urgent: [risk], fresh: [it], notFixed: [it] }, { now });
   assert.equal(d.subject, "Adjustments and hold moves to look into - 12/14");
   assert.deepEqual(d.lines.map(l => [l.n, l.section, l.action, l.keys, l.ref_nbr]), [[1, "urgent", "followup", ["K"], "WIR000043929"], [2, "fresh", "emailed", ["K", "K2"], "WIR000040984"], [3, "notFixed", "followup", ["K", "K2"], "WIR000040984"]]);
+  assert.deepEqual(d.lines[1].items, [{ key: "K", pn: "18175" }, { key: "K2", pn: "18328" }]);
+  assert.deepEqual(d.lines[0].items, [{ key: "K", pn: "53U00001" }]);
   assert.match(d.body, /\n\nNeeded on the line now:\n\n1\. We have 0 of 53U00001 available and 600 are in hold \(moved on 12\/14 on WIR000043929\)\./);   // dated, never "today": it may be sent a day late
   assert.ok(!/\btoday on\b/.test(d.body));
   assert.match(d.body, /\n\n2\. 2 parts were moved to INVHOLD on 12\/1 on WIR000040984:\n172 of 18175 from LM0404\n172 of 18328 from LM0404\nCan you let me know why these were moved\?/);
