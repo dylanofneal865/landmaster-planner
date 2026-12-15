@@ -556,8 +556,8 @@ test("stuck stock: a flag is opened only when the line needs it and no hold move
     { key: "STUCK::DONE::2026-12-01", pn: "DONE", type: "STUCK", status: "answered", emailed_at: "2026-12-02T10:00:00Z", reason: "found at LM0404, moved back", qty: 9 },
   ];
   const sp = I.planStuck({ stuckRows, parts, flags, cfg, nowIso: "2026-12-15T12:00:00Z", todayIso: "2026-12-15" });
-  assert.deepEqual(sp.risks.map(r => [r.pn, r.level, r.inHold, r.keys]), [["OUT", "out", true, ["WIR000043929::OUT::HOLD"]], ["SOON", "urgent", false, ["STUCK::SOON::2026-12-15"]]]);
-  assert.deepEqual(sp.inserts.map(f => [f.key, f.type, f.qty, f.value, f.status]), [["STUCK::SOON::2026-12-15", "STUCK", 260, 780, "open"]]);
+  assert.deepEqual(sp.risks.map(r => [r.pn, r.level, r.inHold, r.keys]), [["OUT", "out", true, ["WIR000043929::OUT::HOLD"]], ["SOON", "urgent", false, ["STUCK::SOON::2026-12-15::1200"]]]);
+  assert.deepEqual(sp.inserts.map(f => [f.key, f.type, f.qty, f.value, f.status]), [["STUCK::SOON::2026-12-15::1200", "STUCK", 260, 780, "open"]]);
   const u = Object.fromEntries(sp.updates.map(x => [x.key, x.patch]));
   assert.equal(u["STUCK::WAS::2026-12-01"].closed_how, "withdrawn", "no longer short and nobody was asked");
   assert.ok(u["STUCK::GONE::2026-12-01"].fixed_at && !u["STUCK::GONE::2026-12-01"].status, "nothing stuck any more: fixed, still needs the reason");
@@ -565,7 +565,7 @@ test("stuck stock: a flag is opened only when the line needs it and no hold move
   // Next run: the flag opened above is reused, not duplicated.
   const again = I.planStuck({ stuckRows, parts, flags: flags.concat(sp.inserts), cfg, nowIso: "2026-12-16T12:00:00Z", todayIso: "2026-12-16" });
   assert.deepEqual(again.inserts, []);
-  assert.deepEqual(again.risks.find(r => r.pn === "SOON").keys, ["STUCK::SOON::2026-12-15"]);
+  assert.deepEqual(again.risks.find(r => r.pn === "SOON").keys, ["STUCK::SOON::2026-12-15::1200"]);
 });
 
 test("daily email: parts the line is out of lead it, then one numbered item per document", async () => {
@@ -581,13 +581,14 @@ test("daily email: parts the line is out of lead it, then one numbered item per 
   supa.T("inv_watch_flags").set("H3", hf({ key: "H3", pn: "D", qty: 7 }));
   const cfg = I.configFromEnv({}, {});
   const d = await I.buildDigestState(supa, cfg, { to: ["inventory@whisperev.com"], cc: [] }, () => {}, new Date());
-  assert.deepEqual(d.lines.map(l => [l.n, l.section, l.action, l.keys]), [[1, "urgent", "emailed", ["H1"]], [2, "urgent", "emailed", [`STUCK::C::${I.easternParts(new Date()).iso}`]], [3, "fresh", "emailed", ["H2", "H3"]]]);
+  assert.deepEqual(d.lines.map(l => [l.n, l.section, l.action, l.keys]), [[1, "urgent", "emailed", ["H1"]], [2, "urgent", "emailed", [d.lines[1].keys[0]]], [3, "fresh", "emailed", ["H2", "H3"]]]);
   assert.match(d.body, /Needed on the line now:\n\n1\. We have 0 of A available and 600 are in hold \(moved on \d+\/\d+ on WIR000000050\)\./);
   assert.match(d.body, /\n2\. We have 10 of C available, about 2 days of use, and 80 are on hand but not in a usable location\./);
   assert.match(d.body, /\n3\. 2 parts were moved to INVHOLD on \d+\/\d+ on WIR000000050:\n40 of B from LM0417\n7 of D from LM0417\nCan you let me know why these were moved\?/);
   assert.deepEqual(require("../lib/inv-watch-engine.js").emailViolations(d.body), []);
   assert.deepEqual(d.urgent.map(u => [u.pn, u.level, u.stuck]), [["A", "out", 600], ["C", "urgent", 80]]);
   assert.deepEqual([d.counts.out, d.counts.runningOut, d.counts.urgent, d.counts.fresh], [1, 1, 2, 1]);
+  assert.match(d.lines[1].keys[0], /^STUCK::C::\d{4}-\d{2}-\d{2}::\d{4}$/);
   assert.equal(supa.T("inv_watch_flags").get(d.lines[1].keys[0]).type, "STUCK");
   // The email went out: the task records each key with the line's own action, and the sync applies it.
   await supa.from("inv_watch_inbox").insert(d.lines.flatMap(l => l.keys.map(k => ({ action: l.action, flag_key: k, by: "daily email" }))));
@@ -595,4 +596,49 @@ test("daily email: parts the line is out of lead it, then one numbered item per 
   assert.deepEqual([r.applied, r.failed], [4, 0]);
   const d2 = await I.buildDigestState(supa, cfg, { to: ["inventory@whisperev.com"], cc: [] }, () => {}, new Date());
   assert.deepEqual(d2.lines.map(l => [l.section, l.action, l.keys.length]), [["urgent", "followup", 1], ["urgent", "followup", 1]], "still out: asked again the next day; the document is not repeated");
+});
+
+test("a read that lands while inventory is being rewritten changes nothing", async () => {
+  const supa = mockSupa();
+  supa.T("parts").set("A", { pn: "A", data: { itemType: "base_bom", cost: 2, onHand: 0, daily: 5, ltWeeks: 2 } });
+  supa.T("parts").set("C", { pn: "C", data: { itemType: "base_bom", cost: 2, onHand: 10, daily: 5, ltWeeks: 6 } });
+  const full = () => { supa.T("inv_watch_stuck").clear();
+    supa.T("inv_watch_stuck").set("A", { pn: "A", physical: 600, usable: 0, stuck: 600, hold_ledger: 600, last_in_date: iso(-1), last_in_ref: "WIR000000050", last_in_by: "JMyers", sentinels: 1337 });
+    supa.T("inv_watch_stuck").set("C", { pn: "C", physical: 90, usable: 10, stuck: 80, hold_ledger: 0, sentinels: 1337 }); };
+  const cfg = I.configFromEnv({}, {}), mem = {}, fast = { tries: 2, waitMs: 0 };
+  full();
+  const d1 = await I.buildDigestState(supa, cfg, { to: ["inventory@whisperev.com"], cc: [] }, () => {}, new Date(), mem, fast);
+  assert.equal(mem.stuckBaseline, 1337);
+  assert.deepEqual(d1.urgent.map(u => u.pn), ["A", "C"]);
+  assert.equal(d1.counts.sentinels, 1337);
+  const stuckKeys = [...supa.T("inv_watch_flags").keys()];
+  assert.equal(stuckKeys.length, 2);
+  // Someone was asked about A, then a read lands mid-rewrite: only C is there, out of 194 parts.
+  supa.T("inv_watch_flags").get(d1.urgent[0].keys[0]).emailed_at = new Date().toISOString();
+  supa.T("inv_watch_flags").get(d1.urgent[0].keys[0]).status = "emailed";
+  supa.T("inv_watch_stuck").clear();
+  supa.T("inv_watch_stuck").set("C", { pn: "C", physical: 90, usable: 10, stuck: 80, hold_ledger: 0, sentinels: 194 });
+  const logs = [];
+  const d2 = await I.buildDigestState(supa, cfg, { to: [], cc: [] }, (m) => logs.push(m), new Date(), mem, fast);
+  assert.equal(d2, null);
+  assert.match(logs.join("\n"), /read 194 of about 1337 parts/);
+  assert.equal(supa.T("inv_watch_flags").get(d1.urgent[0].keys[0]).fixed_at, undefined, "A is not marked fixed just because it was missing from a partial read");
+  assert.equal(supa.T("inv_watch_state").get("digest").data.builtAt, d1.builtAt, "the stored email is left as it was");
+  // Empty table mid-rewrite: same.
+  supa.T("inv_watch_stuck").clear();
+  assert.equal(await I.buildDigestState(supa, cfg, { to: [], cc: [] }, () => {}, new Date(), mem, fast), null);
+  // Settled again: carries on, same flags.
+  full();
+  const d3 = await I.buildDigestState(supa, cfg, { to: [], cc: [] }, () => {}, new Date(), mem, fast);
+  assert.deepEqual(d3.urgent.map(u => u.keys[0]), d1.urgent.map(u => u.keys[0]));
+  assert.equal(supa.T("inv_watch_flags").size, 2);
+  // A real, lasting drop is accepted after half an hour.
+  assert.deepEqual(I.stuckReadSettled([{ sentinels: 1320 }], 1337), { ok: true, sentinels: 1320 });
+  assert.deepEqual(I.stuckReadSettled([{ sentinels: 1200 }], 1337), { ok: false, sentinels: 1200 });
+  supa.T("inv_watch_stuck").clear();
+  supa.T("inv_watch_stuck").set("C", { pn: "C", physical: 90, usable: 10, stuck: 80, hold_ledger: 0, sentinels: 1200 });
+  mem.stuckLowSince = new Date(Date.now() - 31 * 60000).toISOString();
+  const d4 = await I.buildDigestState(supa, cfg, { to: [], cc: [] }, () => {}, new Date(), mem, fast);
+  assert.equal(mem.stuckBaseline, 1200);
+  assert.ok(d4 && d4.urgent.length === 1);
 });

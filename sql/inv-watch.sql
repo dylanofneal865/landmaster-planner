@@ -142,16 +142,24 @@ with wh as (select pn, sum(qty) as physical from public.part_locations where loc
 usable as (select pn, sum(qty) as usable from public.part_locations where location <> '__warehouse__' group by pn),
 hold as (select pn, sum(direction * qty) as hold_ledger from public.inv_transactions
          where upper(location) in ('INVHOLD','LMHOLD') and released is not false group by pn),
-last_in as (select distinct on (pn) pn, tran_date as last_in_date, ref_nbr as last_in_ref, created_by as last_in_by
-            from public.inv_transactions
-            where upper(location) in ('INVHOLD','LMHOLD') and direction = 1 and kind = 'transfer' and released is not false
-            order by pn, tran_date desc, created_on desc nulls last),
+-- the last move into hold from a usable location (not hold to hold)
+last_in as (select distinct on (t.pn) t.pn, t.tran_date as last_in_date, t.ref_nbr as last_in_ref, t.created_by as last_in_by
+            from public.inv_transactions t
+            where upper(t.location) in ('INVHOLD','LMHOLD') and t.direction = 1 and t.kind = 'transfer' and t.released is not false
+              and not exists (select 1 from public.inv_transactions o
+                              where o.ref_nbr = t.ref_nbr and o.pn = t.pn and o.direction = -1
+                                and upper(o.location) in ('INVHOLD','LMHOLD'))
+            order by t.pn, t.tran_date desc, t.created_on desc nulls last),
 x as (select w.pn, w.physical, coalesce(u.usable, 0) as usable,
              least(w.physical - coalesce(u.usable, 0),
                    w.physical - greatest(coalesce(nullif(p.data->>'onHand', '')::numeric, 0), 0)) as stuck
-      from wh w left join usable u using (pn) left join public.parts p on p.pn = w.pn)
-select x.pn, x.physical, x.usable, x.stuck, coalesce(h.hold_ledger, 0) as hold_ledger, li.last_in_date, li.last_in_ref, li.last_in_by
-from x left join hold h using (pn) left join last_in li using (pn)
+      from wh w left join usable u using (pn) left join public.parts p on p.pn = w.pn),
+-- how many parts have a warehouse row in this snapshot: the inventory sync
+-- deletes and re-inserts part_locations every two minutes, and a reader
+-- uses this count to tell a partial read from a complete one
+meta as (select count(*) as sentinels from wh)
+select x.pn, x.physical, x.usable, x.stuck, coalesce(h.hold_ledger, 0) as hold_ledger, li.last_in_date, li.last_in_ref, li.last_in_by, m.sentinels
+from x cross join meta m left join hold h using (pn) left join last_in li using (pn)
 where x.stuck > 0;
 
 grant select on public.inv_watch_stuck to anon, authenticated;

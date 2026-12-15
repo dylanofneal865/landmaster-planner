@@ -32,7 +32,7 @@
    ===================================================== */
 
 const IW_STATE = {
-  flags: null, stuck: [], stuckError: null, digest: null,
+  flags: null, stuck: [], stuckError: null, digest: null, _sentinels: 0, _stuckRetry: 0,
   loading: false, error: null, setupMissing: false,
   view: "risk",              // risk | docs | adjin | closed
   filter: "open",            // documents: open | notsent | followup | answered | all
@@ -96,11 +96,22 @@ async function _iwLoad() {
     IW_STATE.setupMissing = false;
     IW_STATE.flags = (open.data || []).concat(closed.data || []);
     IW_STATE.heartbeat = hb.data || null;
-    IW_STATE.stuck = stuck.error ? [] : (stuck.data || []);
-    IW_STATE.stuckError = stuck.error ? String(stuck.error.message || stuck.error) : null;
     for (const r of st.data || []) {
       if (r.key === "config") IW_STATE.config = r.data;
       if (r.key === "digest") IW_STATE.digest = r.data;
+    }
+    // The inventory sync rewrites the location table every two minutes. A
+    // read that lands inside the rewrite sees only part of it, so it is
+    // checked against the part count the sync last accepted. A partial
+    // read keeps what was on screen and tries again in a few seconds.
+    IW_STATE.stuckError = stuck.error ? String(stuck.error.message || stuck.error) : null;
+    if (!stuck.error) {
+      const rows = stuck.data || [];
+      const base = Number(IW_STATE.digest && IW_STATE.digest.counts && IW_STATE.digest.counts.sentinels) || IW_STATE._sentinels || 0;
+      const n = rows.length ? Number(rows[0].sentinels) : 0;
+      const settled = !Number.isFinite(n) || base === 0 || n >= base * 0.98;
+      if (settled) { IW_STATE.stuck = rows; if (Number.isFinite(n) && n > 0) IW_STATE._sentinels = n; IW_STATE._stuckRetry = 0; }
+      else if ((IW_STATE._stuckRetry = (IW_STATE._stuckRetry || 0) + 1) <= 6) setTimeout(() => { if (CURRENT_ROUTE === "inv-watch") _iwLoad().then(() => { if (CURRENT_ROUTE === "inv-watch") refresh(); }); }, 5000);
     }
     const sd = (sy && sy.data && (sy.data.data || sy.data)) || {};
     IW_STATE.sync = { lastRunAt: sd.lastRunAt || null, backfillDone: sd.backfillDone === true || sd.backfillDone === "true", backfillNext: sd.backfillNext || null, flagSince: sd.flagSince || null };
