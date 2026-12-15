@@ -390,6 +390,14 @@ test("every email opens by saying it is automated, and still passes the wording 
   }
   assert.match(W.emailForRisk(risk, { now }).body, /We have 0 of 53U00001 available and 600 are in hold \(moved today on WIR000043929\)\. Can you check them today, move back what is good and let me know why they were moved\?/);
   assert.match(W.emailForRisk(loose, { now }).body, /We have 2 of 19719 available, about 2 days of use, and 8 are on hand but not in a usable location\. Can you find them today and let me know why they are not available\?/);
+  // A part with stock in hold that the line is not short of yet: same facts, no "today".
+  const calm = Object.assign(W.riskOf({ onHand: 198, daily: 17.6, ltWeeks: 2 }, 700), { pn: "16U00002", inHold: true, lastRef: "WIR000043929", lastDate: "2026-12-14" });
+  assert.equal(calm.level, null);
+  const ce = W.emailForRisk(calm, { now });
+  assert.match(ce.body, /flagged the item below and needs a reason for it\.\n\nWe have 198 of 16U00002 available, about 11 days of use, and 700 are in hold \(moved today on WIR000043929\)\. Can you check them, move back what is good and let me know why they were moved\?/);
+  assert.deepEqual(W.emailViolations(ce.body), []);
+  const unused = Object.assign(W.riskOf({ onHand: 40, daily: 0, ltWeeks: 2 }, 5), { pn: "X1", inHold: true, lastRef: "" });
+  assert.match(W.emailForRisk(unused, { now }).body, /We have 40 of X1 available and 5 are in hold\. Can you check them, move back what is good and let me know why they were moved\?/);
   const d = W.buildDigest({ urgent: [risk], fresh: [it], notFixed: [it] }, { now });
   assert.equal(d.subject, "Adjustments and hold moves to look into - 12/14");
   assert.deepEqual(d.lines.map(l => [l.n, l.section, l.action, l.keys, l.ref_nbr]), [[1, "urgent", "followup", ["K"], "WIR000043929"], [2, "fresh", "emailed", ["K", "K2"], "WIR000040984"], [3, "notFixed", "followup", ["K", "K2"], "WIR000040984"]]);

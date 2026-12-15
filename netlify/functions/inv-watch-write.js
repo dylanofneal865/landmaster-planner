@@ -19,6 +19,7 @@
 //   { op: "close",    key, by, noFixNeeded? }      needs reason; needs fix or noFixNeeded
 //   { op: "reopen",   key, by }
 //   { op: "setConfig", config: { holdLocations?, minUnits?, minUsd?, flagLookbackDays?, historyComplete?, historyStart? } }
+//   { op: "askStuck", pn, by }                     inventory was asked about stuck stock on a part: mark its open flags, or open one
 //   { op: "rescan" }                               look at every candidate part in the flag window again on the next run
 //   { op: "runNow", by }                           turn the sync on (first time) and start a run now
 //
@@ -51,6 +52,35 @@ async function applyOp(supa, w, ctx) {
         n++;
       }
       return { ok: true, op, updated: n };
+    }
+    // A part with stock stuck that has no open flag yet (moved before the
+    // list started, or not short enough for the sync to open one). Asking
+    // inventory about it opens its STUCK flag already marked as asked, so
+    // the reason has somewhere to go and the fix is watched for.
+    if (op === "askStuck") {
+      const pn = clean(w.pn, 80);
+      if (!pn) return { ok: false, error: "pn required" };
+      const { data: openFlags, error: fErr } = await supa.from("inv_watch_flags").select("key, type, status, fixed_at, emailed_at, followup_count").eq("pn", pn).neq("status", "closed");
+      if (fErr) return { ok: false, error: fErr.message };
+      const mine = (openFlags || []).filter(f => (f.type === "HOLD_IN" && !f.fixed_at) || f.type === "STUCK");
+      if (mine.length) return applyOp(supa, { op: "emailed", keys: mine.map(f => f.key), by, followUp: mine.every(f => f.emailed_at) }, ctx);
+      const { data: row, error: sErr } = await supa.from("inv_watch_stuck").select("*").eq("pn", pn).maybeSingle();
+      if (sErr) return { ok: false, error: sErr.message };
+      if (!row || !(Number(row.stuck) > 0)) return { ok: false, error: "Nothing shows as stuck on that part right now. Inventory may be mid-refresh: try again in a few seconds." };
+      const { data: part } = await supa.from("parts").select("pn, data").eq("pn", pn).maybeSingle();
+      const stuck = Number(row.stuck) || 0;
+      const inHold = (Number(row.hold_ledger) || 0) > 0 && (Number(row.hold_ledger) || 0) >= stuck * 0.5;
+      const key = `STUCK::${pn}::${now.slice(0, 10)}::${now.slice(11, 16).replace(":", "")}`;
+      const flag = {
+        key, pn, type: "STUCK", status: "emailed", emailed_at: now, emailed_by: by, followup_count: 0,
+        ref_nbr: row.last_in_ref || "", tran_date: row.last_in_date || now.slice(0, 10), created_by: row.last_in_by || "",
+        qty: stuck, value: Math.round(stuck * (Number(part && part.data && part.data.cost) || 0) * 100) / 100,
+        location: inHold ? "hold" : "", from_location: "", to_location: "", verdict: null, confidence: null, ask: "", split: {},
+        evidence: { stuck: { physical: Number(row.physical) || 0, usable: Number(row.usable) || 0, hold_ledger: Number(row.hold_ledger) || 0 }, openedBy: by }, updated_at: now,
+      };
+      const { error: iErr } = await supa.from("inv_watch_flags").insert(flag);
+      if (iErr) return { ok: false, error: iErr.message };
+      return { ok: true, op, key, updated: 1 };
     }
     if (op === "answer" || op === "close" || op === "reopen") {
       const key = clean(w.key, 200);

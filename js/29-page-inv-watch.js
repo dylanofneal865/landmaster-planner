@@ -8,11 +8,12 @@
 
    WHAT THIS PAGE IS FOR
    Not running out of a part because of a transfer or an adjustment.
-     1. LINE AT RISK -- parts the line is out of, or about to be, while
-        pieces sit in hold (or anywhere else that is not a usable
-        location). Built from what is physically in the warehouse vs
-        what is in usable locations right now, so it does not depend on
-        how far back the transaction history goes.
+     1. IN HOLD NOW -- every part with pieces sitting in hold (or
+        anywhere else that is not a usable location), worst first: the
+        ones the line is out of, then the ones within days of it, then
+        under lead time, then the rest. Built from what is physically in
+        the warehouse vs what is in usable locations right now, so it
+        does not depend on how far back the transaction history goes.
      2. ADJUSTED IN, NOT COUNTED -- stock the planner is counting on that
         only exists because of an adjustment.
      3. DOCUMENTS -- every adjustment and hold move since the list start
@@ -36,7 +37,7 @@ const IW_STATE = {
   loading: false, error: null, setupMissing: false,
   view: "risk",              // risk | docs | adjin | closed
   filter: "open",            // documents: open | notsent | followup | answered | all
-  search: "", showShort: false,
+  search: "", scope: "all",   // in hold now: all | now (out or within 5 days) | short (under lead time)
   heartbeat: null, sync: null, config: null,
   summary: null, summaryOpen: false, summaryLoading: false,
   lastLoadAt: 0, drawer: null,
@@ -205,7 +206,7 @@ function _iwNextPo(pn, idx, today) {
   }
   return Object.assign(best, { total, late: !!best.date && best.date < today });
 }
-function _iwCoverText(r) { return r.avail <= 0 ? "out" : `${fmtNum(r.cover, 1)} d`; }
+function _iwCoverText(r) { return !(r.daily > 0) ? "not used" : r.avail <= 0 ? "out" : `${fmtNum(r.cover, 1)} d`; }
 function _iwPoText(po) {
   if (!po) return `<span class="dim">none open</span>`;
   return `${po.date ? esc(_iwMd(po.date)) : "no date"}${po.late ? ' <span class="pill crit" style="font-size:9px">LATE</span>' : ""}<div class="dim tiny">${fmtNum(po.qty)}${po.po ? ` · <span class="mono">${esc(po.po)}</span>` : ""}</div>`;
@@ -213,7 +214,7 @@ function _iwPoText(po) {
 // How a set of flags stands, in one label.
 function _iwStanding(flags, today, cfg) {
   const live = flags.filter(f => f.status !== "closed");
-  if (!flags.length) return { label: "not tracked yet", cls: "", followUp: false, sent: null };
+  if (!flags.length) return { label: "not asked yet", cls: "", followUp: false, sent: null };
   if (!live.length) return { label: "closed", cls: "ok", followUp: false, sent: null };
   const reasons = live.filter(f => String(f.reason || "").trim()).length;
   const fixed = live.filter(f => f.fixed_at).length;
@@ -244,22 +245,24 @@ function _iwBuild() {
     if (!p) continue;
     const stuck = Number(row.stuck) || 0;
     stuckUsd += stuck * (Number(p.cost) || 0); stuckParts++;
-    if (types.length && !types.includes(String(p.itemType || "").toLowerCase())) continue;
-    const r = InvWatch.riskOf(p, stuck, cfg);
-    if (!r.level) continue;
+    // Every part with stock stuck is listed. Only the kinds of part the
+    // planner buys or builds with are graded for run-out.
+    const graded = !types.length || types.includes(String(p.itemType || "").toLowerCase());
+    const r = InvWatch.riskOf(graded ? p : Object.assign({}, p, { daily: 0 }), stuck, cfg);
     const mine = (byPn.get(row.pn) || []).filter(f => (f.type === "HOLD_IN" && !f.fixed_at) || f.type === "STUCK");
     // No cost on the part in the planner: use the unit value Acumatica put on the hold move.
     const priced = mine.find(f => Number(f.qty) > 0 && Number(f.value) > 0);
     const unit = Number(p.cost) || (priced ? Number(priced.value) / Number(priced.qty) : 0);
     const inHold = (Number(row.hold_ledger) || 0) > 0 && (Number(row.hold_ledger) || 0) >= stuck * 0.5;
     risks.push(Object.assign({}, r, {
-      pn: row.pn, desc: p.desc || "", supplier: p.supplier || "", inHold, physical: Number(row.physical) || 0, usable: Number(row.usable) || 0, holdLedger: Number(row.hold_ledger) || 0,
+      pn: row.pn, desc: p.desc || "", supplier: p.supplier || "", inHold, graded, pct: Number(row.physical) > 0 ? stuck / Number(row.physical) : null, physical: Number(row.physical) || 0, usable: Number(row.usable) || 0, holdLedger: Number(row.hold_ledger) || 0,
       lastRef: row.last_in_ref || "", lastDate: row.last_in_date || "", createdBy: row.last_in_by || "",
       value: stuck * unit, flags: mine, keys: mine.map(f => f.key),
       nextPo: _iwNextPo(row.pn, poIdx, today), standing: _iwStanding(mine, today, cfg),
     }));
   }
-  risks.sort((a, b) => (a.rank - b.rank) || (a.cover - b.cover) || (b.daily - a.daily));
+  const cv = (r) => (r.cover == null ? 1e9 : r.cover);
+  risks.sort((a, b) => (a.rank - b.rank) || (cv(a) - cv(b)) || (b.value - a.value) || (b.stuck - a.stuck));
 
   // 2. Adjusted in, not counted.
   const adjIn = open.filter(f => f.type === "ADJ_IN" && !f.fixed_at).map(f => {
@@ -312,8 +315,10 @@ async function _iwDraftRisk(pn) {
   const r = _iwBuild().risks.find(x => x.pn === pn);
   if (!r) { showToast("Not on the list any more. Reload the page.", "warn"); return; }
   _iwMail(InvWatch.emailForRisk(r, {}));
-  if (!r.flags.length) { showToast("Drafted. It will show as asked after the next sync starts tracking this part.", "ok", "Draft email", 7000); return; }
-  await _iwMarkSent(r.flags, true);
+  if (r.flags.length) { await _iwMarkSent(r.flags, true); return; }
+  // Nothing open on this part yet: asking about it starts tracking it.
+  try { await _iwPost([{ op: "askStuck", pn, by: _iwBy() }]); await _iwAfterWrite(); }
+  catch (err) { showToast(`Drafted, but could not mark it as asked: ${err.message}`, "warn", "Draft email", 9000); }
 }
 async function _iwDraftDoc(id, followUp) {
   const d = _iwBuild().docs.find(x => x.id === id);
@@ -382,7 +387,7 @@ async function _iwProbe() {
 function _iwSetView(v) { IW_STATE.view = v; refresh(); }
 function _iwSetFilter(v) { IW_STATE.filter = v; refresh(); }
 function _iwSetSearch(v) { IW_STATE.search = String(v || ""); refresh(); }
-function _iwToggleShort() { IW_STATE.showShort = !IW_STATE.showShort; refresh(); }
+function _iwSetScope(v) { IW_STATE.scope = v; IW_STATE.view = "risk"; refresh(); }
 
 /* ---------------- by person (last 7 days) ---------------- */
 
@@ -466,7 +471,7 @@ function _iwOpenPart(pn) {
   IW_STATE.drawer = { type: "part", id: pn, keys: keyFlags.map(f => f.key) };
   const email = r ? InvWatch.emailForRisk(r, {}) : (flags[0] ? InvWatch.emailFor(flags[0], {}) : null);
   const draftCall = r ? `_iwDraftRisk('${esc(pn)}')` : (flags[0] ? `_iwDraftFlag('${esc(flags[0].key)}')` : "");
-  const lvl = r ? (r.level === "out" ? "0 available, stock stuck" : r.level === "urgent" ? "5 days of use or less, stock stuck" : "Under lead time, stock stuck") : "Part";
+  const lvl = r ? (r.level === "out" ? "0 available, stock stuck" : r.level === "urgent" ? "5 days of use or less, stock stuck" : r.level === "short" ? "Under lead time, stock stuck" : "Stock in hold") : "Part";
   openDrawer(`
     <div class="drawer-head">
       <div class="title-block">
@@ -483,7 +488,7 @@ function _iwOpenPart(pn) {
         <tr><td>Days of use left</td><td class="right num ${r && r.rank <= 1 ? "text-crit bold" : ""}">${r ? esc(_iwCoverText(r)) : "—"}</td><td>Lead time</td><td class="right num">${p.ltWeeks == null ? "—" : fmtNum(p.ltWeeks, 1) + " wk"}</td></tr>
         <tr><td>Next PO</td><td class="right">${r ? _iwPoText(r.nextPo) : "—"}</td><td>All open POs</td><td class="right num">${r && r.nextPo ? fmtNum(r.nextPo.total) : "0"}</td></tr>
         <tr><td>On hand in the warehouse</td><td class="right num">${stuckRow ? fmtNum(stuckRow.physical) : "—"}</td><td>In usable locations</td><td class="right num">${stuckRow ? fmtNum(stuckRow.usable) : "—"}</td></tr>
-        <tr><td>Not usable (hold etc.)</td><td class="right num ${stuckRow ? "text-warn bold" : ""}">${stuckRow ? fmtNum(stuckRow.stuck) : "0"}</td><td>Days of use if it were usable</td><td class="right num">${r ? fmtNum(r.coverIfReleased, 1) + " d" : "—"}</td></tr>
+        <tr><td>Not usable (hold etc.)</td><td class="right num ${stuckRow ? "text-warn bold" : ""}">${stuckRow ? fmtNum(stuckRow.stuck) : "0"}</td><td>Days of use if it were usable</td><td class="right num">${r && r.coverIfReleased != null ? fmtNum(r.coverIfReleased, 1) + " d" : "—"}</td></tr>
       </tbody></table></div>
       ${stuckRow ? `<div class="dim tiny" style="margin-top:4px">Hold ledger: ${fmtNum(stuckRow.hold_ledger)}${stuckRow.last_in_ref ? ` · last moved to hold ${esc(_iwMd(stuckRow.last_in_date))} on <span class="mono">${esc(stuckRow.last_in_ref)}</span> by ${esc(stuckRow.last_in_by || "unknown")}` : " · no move into hold on record since the history starts"}</div>` : ""}
       ${locs.length ? `<div class="tiny" style="margin-top:6px">Usable locations: ${locs.map(l => `<span class="mono">${esc(l.location)}</span> ${fmtNum(l.qty)}`).join(" · ")}</div>` : ""}
@@ -555,15 +560,15 @@ function _iwSetupHtml() {
 function _iwPill(s) { return `<span class="pill ${s.cls}" style="font-size:9px;white-space:nowrap">${esc(s.label)}</span>`; }
 function _iwRiskRows(list) {
   return list.map(r => `
-    <tr class="${r.level === "out" ? "iw-out" : r.level === "urgent" ? "iw-due" : ""}" style="cursor:pointer" onclick="_iwOpenPart('${esc(r.pn)}')">
+    <tr class="${r.level === "out" ? "iw-out" : r.level === "urgent" ? "iw-due" : r.level === "short" ? "iw-short" : ""}" style="cursor:pointer" onclick="_iwOpenPart('${esc(r.pn)}')">
       <td class="mono">${esc(r.pn)}<div class="dim tiny" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.desc)}">${esc(r.desc)}</div></td>
       <td class="right num ${r.avail <= 0 ? "text-crit bold" : ""}">${fmtNum(r.avail)}</td>
       <td class="right num">${fmtNum(r.daily, 1)}</td>
-      <td class="right num ${r.rank <= 1 ? "text-crit bold" : "text-warn"}">${esc(_iwCoverText(r))}</td>
+      <td class="right num ${r.rank <= 1 ? "text-crit bold" : r.rank === 2 ? "text-warn" : ""}">${esc(_iwCoverText(r))}</td>
       <td class="right tiny">${_iwPoText(r.nextPo)}</td>
       <td class="right num">${r.leadDays ? fmtNum(r.leadDays / 5, 1) + " wk" : "—"}</td>
-      <td class="right num bold">${fmtNum(r.stuck)}<div class="dim tiny">${fmtMoney(r.value)}</div></td>
-      <td class="right num text-ok">${fmtNum(r.coverIfReleased, 1)} d</td>
+      <td class="right num bold">${fmtNum(r.stuck)}<div class="dim tiny">${fmtMoney(r.value)}${r.pct != null ? ` · ${Math.round(r.pct * 100)}% of on hand` : ""}</div></td>
+      <td class="right num text-ok">${r.coverIfReleased == null ? "—" : fmtNum(r.coverIfReleased, 1) + " d"}</td>
       <td class="tiny">${r.inHold ? `in hold${r.lastRef ? ` since ${esc(_iwMd(r.lastDate))}<div class="dim"><span class="mono">${esc(r.lastRef)}</span> · ${esc(r.createdBy || "unknown")}</div>` : ""}` : `not in a usable location${r.lastRef ? `<div class="dim">last hold move ${esc(_iwMd(r.lastDate))} <span class="mono">${esc(r.lastRef)}</span></div>` : ""}`}</td>
       <td>${_iwPill(r.standing)}</td>
       <td style="white-space:nowrap"><button class="btn xs" onclick="event.stopPropagation();_iwDraftRisk('${esc(r.pn)}')">${r.standing.sent ? "Draft follow-up" : "Draft email"}</button></td>
@@ -576,8 +581,9 @@ function renderInvWatch() {
   const ready = IW_STATE.flags !== null && !IW_STATE.loading;
   const b = ready ? _iwBuild() : { risks: [], adjIn: [], docs: [], closed: [], open: [], stuckUsd: 0, stuckParts: 0 };
   const c = _iwContacts();
-  const now = b.risks.filter(r => r.rank <= 1 && _iwMatches(`${r.pn} ${r.desc} ${r.lastRef} ${r.createdBy}`));
-  const short = b.risks.filter(r => r.rank === 2 && _iwMatches(`${r.pn} ${r.desc} ${r.lastRef} ${r.createdBy}`));
+  const inScope = (r) => IW_STATE.scope === "now" ? r.rank <= 1 : IW_STATE.scope === "short" ? r.rank === 2 : true;
+  const held = b.risks.filter(r => inScope(r) && _iwMatches(`${r.pn} ${r.desc} ${r.lastRef} ${r.createdBy} ${r.supplier}`));
+  const scopeChip = (id, label, n) => `<button class="btn xs ${IW_STATE.scope === id ? "primary" : "ghost"}" onclick="_iwSetScope('${id}')">${label} (${n})</button>`;
   const nOut = b.risks.filter(r => r.level === "out").length, nSoon = b.risks.filter(r => r.level === "urgent").length, nShort = b.risks.filter(r => r.level === "short").length;
   const docsVisible = b.docs.filter(_iwDocVisible);
   const noReasonDocs = b.docs.filter(d => d.noReason > 0).length;
@@ -592,10 +598,9 @@ function renderInvWatch() {
   if (ready && IW_STATE.view === "risk") {
     body = `
       ${IW_STATE.stuckError ? `<div class="banner warn tiny" style="margin:8px 0">Stuck stock could not be read: ${esc(IW_STATE.stuckError)}</div>` : ""}
-      ${now.length === 0 ? `<div class="empty"><div class="empty-title muted">Nothing the line needs is stuck</div><div class="empty-msg">No part is at zero, or within 5 days of it, with stock sitting in hold.</div></div>`
-        : `<div class="tbl-wrap"><table class="tbl iw-table">${riskHead}<tbody>${_iwRiskRows(now)}</tbody></table></div>`}
-      <div class="dr-section" style="margin-top:16px;cursor:pointer" onclick="_iwToggleShort()">${IW_STATE.showShort ? "▾" : "▸"} Under lead time with stock stuck (${short.length})</div>
-      ${IW_STATE.showShort ? (short.length ? `<div class="dim tiny" style="margin:2px 0 6px">Less on the shelf than a new order takes to arrive. Unless a PO is already on the way, the stuck stock is what covers them.</div><div class="tbl-wrap"><table class="tbl iw-table">${riskHead}<tbody>${_iwRiskRows(short)}</tbody></table></div>` : `<div class="dim tiny">None.</div>`) : ""}
+      <div class="iw-bar" style="margin-top:0">${scopeChip("all", "Everything in hold", b.risks.length)}${scopeChip("now", "Out or 5 days or less", nOut + nSoon)}${scopeChip("short", "Under lead time", nShort)}<span class="dim tiny">Worst first: out, then days left, then dollars.</span></div>
+      ${held.length === 0 ? `<div class="empty"><div class="empty-title muted">${b.risks.length === 0 ? "Nothing is sitting in hold" : "Nothing here"}</div><div class="empty-msg">${b.risks.length === 0 ? "Every piece on hand is in a usable location." : "No part matches."}</div></div>`
+        : `<div class="tbl-wrap"><table class="tbl iw-table">${riskHead}<tbody>${_iwRiskRows(held)}</tbody></table></div>`}
       <div class="dim tiny" style="margin-top:8px">Stuck = on hand in the warehouse minus what is in usable locations, from the inventory sync. Days left = available ÷ use per workday, before any open PO. This page never writes on-hand.</div>`;
   } else if (ready && IW_STATE.view === "adjin") {
     body = adjVisible.length === 0 ? `<div class="empty"><div class="empty-title muted">Nothing here</div><div class="empty-msg">No adjust-in is waiting on a count.</div></div>` : `
@@ -650,6 +655,7 @@ function renderInvWatch() {
       .iw-table td { vertical-align:top; }
       tr.iw-out td:first-child { box-shadow: inset 4px 0 0 var(--crit,#dc2626); }
       tr.iw-due td:first-child { box-shadow: inset 3px 0 0 var(--warn,#d97706); }
+      tr.iw-short td:first-child { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--warn,#d97706) 45%, transparent); }
       tr.iw-hit td { background: color-mix(in srgb, var(--warn,#d97706) 14%, transparent); }
     </style>
     <div class="page" data-page="inv-watch">
@@ -670,14 +676,15 @@ function renderInvWatch() {
       ${IW_STATE.error ? _iwSetupHtml() : ""}
       ${!ready ? `<div class="empty tiny muted">Loading…</div>` : `
       <div class="iw-strip">
-        <div class="iw-stat" onclick="_iwSetView('risk')"><div class="iw-stat-label">Out, with stock stuck</div><div class="iw-stat-value ${nOut ? "text-crit" : ""}">${nOut}</div><div class="dim tiny">0 available, pieces in hold</div></div>
-        <div class="iw-stat" onclick="_iwSetView('risk')"><div class="iw-stat-label">5 days or less</div><div class="iw-stat-value ${nSoon ? "text-crit" : ""}">${nSoon}</div><div class="dim tiny">of use left, with stock stuck</div></div>
-        <div class="iw-stat" onclick="IW_STATE.showShort=true;_iwSetView('risk')"><div class="iw-stat-label">Under lead time</div><div class="iw-stat-value ${nShort ? "text-warn" : ""}">${nShort}</div><div class="dim tiny">less on hand than a reorder takes</div></div>
+        <div class="iw-stat" onclick="_iwSetScope('now')"><div class="iw-stat-label">Out, with stock stuck</div><div class="iw-stat-value ${nOut ? "text-crit" : ""}">${nOut}</div><div class="dim tiny">0 available, pieces in hold</div></div>
+        <div class="iw-stat" onclick="_iwSetScope('now')"><div class="iw-stat-label">5 days or less</div><div class="iw-stat-value ${nSoon ? "text-crit" : ""}">${nSoon}</div><div class="dim tiny">of use left, with stock stuck</div></div>
+        <div class="iw-stat" onclick="_iwSetScope('short')"><div class="iw-stat-label">Under lead time</div><div class="iw-stat-value ${nShort ? "text-warn" : ""}">${nShort}</div><div class="dim tiny">less on hand than a reorder takes</div></div>
+        <div class="iw-stat" onclick="_iwSetScope('all')"><div class="iw-stat-label">In hold now</div><div class="iw-stat-value">${b.risks.length}</div><div class="dim tiny">parts · ${fmtMoney(b.stuckUsd)} not usable</div></div>
         <div class="iw-stat" onclick="_iwSetView('adjin')"><div class="iw-stat-label">Adjusted in, not counted</div><div class="iw-stat-value ${thinAdj ? "text-warn" : ""}">${b.adjIn.length}</div><div class="dim tiny">${thinAdj} would leave the part thin</div></div>
-        <div class="iw-stat" onclick="_iwSetView('docs')"><div class="iw-stat-label">Waiting on a reason</div><div class="iw-stat-value">${noReasonDocs}</div><div class="dim tiny">documents · ${fmtMoney(b.stuckUsd)} stuck in ${b.stuckParts} parts</div></div>
+        <div class="iw-stat" onclick="_iwSetView('docs')"><div class="iw-stat-label">Waiting on a reason</div><div class="iw-stat-value">${noReasonDocs}</div><div class="dim tiny">documents since ${esc(_iwMd((IW_STATE.sync || {}).flagSince) || "the list start")}</div></div>
       </div>
       <div class="iw-bar">
-        ${tab("risk", "Line at risk", nOut + nSoon, true)}${tab("adjin", "Adjusted in, not counted", b.adjIn.length)}${tab("docs", "Documents", b.docs.length)}${tab("closed", "Closed 30d", b.closed.length)}
+        ${tab("risk", "In hold now", b.risks.length)}${tab("adjin", "Adjusted in, not counted", b.adjIn.length)}${tab("docs", "Documents", b.docs.length)}${tab("closed", "Closed 30d", b.closed.length)}
         <input class="input" placeholder="Part, doc, user, location" value="${esc(IW_STATE.search)}" onchange="_iwSetSearch(this.value)" style="max-width:220px">
         <span class="flex-1"></span>
         <span class="muted tiny">Send to</span><input class="input" style="width:230px" placeholder="inventory@…" value="${esc(c.to.join(", "))}" onchange="_iwSetContacts('to', this.value)">
@@ -688,7 +695,7 @@ function renderInvWatch() {
 }
 
 if (typeof window !== "undefined") {
-  Object.assign(window, { _iwOpenPart, _iwOpenDoc, _iwDraftRisk, _iwDraftDoc, _iwDraftFlag, _iwDraftDigest, _iwAnswer, _iwClose, _iwReopen, _iwRunNow, _iwProbe, _iwReload, _iwSetView, _iwSetFilter, _iwSetSearch, _iwSetContacts, _iwToggleShort, _iwToggleSummary, _iwDraftSummary });
+  Object.assign(window, { _iwOpenPart, _iwOpenDoc, _iwDraftRisk, _iwDraftDoc, _iwDraftFlag, _iwDraftDigest, _iwAnswer, _iwClose, _iwReopen, _iwRunNow, _iwProbe, _iwReload, _iwSetView, _iwSetFilter, _iwSetSearch, _iwSetContacts, _iwSetScope, _iwToggleSummary, _iwDraftSummary });
   if (!window.__iwTimer) {
     window.__iwTimer = setInterval(_iwTick, 60000);
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", _iwTick);

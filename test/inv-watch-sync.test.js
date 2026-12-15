@@ -642,3 +642,36 @@ test("a read that lands while inventory is being rewritten changes nothing", asy
   assert.equal(mem.stuckBaseline, 1200);
   assert.ok(d4 && d4.urgent.length === 1);
 });
+
+test("asking about stuck stock on a part with nothing open starts tracking it, already marked as asked", async () => {
+  const supa = mockSupa();
+  supa.T("parts").set("P1", { pn: "P1", data: { itemType: "base_bom", cost: 0.5, onHand: 198, daily: 17.6, ltWeeks: 2 } });
+  supa.T("inv_watch_stuck").set("P1", { pn: "P1", physical: 938, usable: 238, stuck: 700, hold_ledger: 700, last_in_date: "2026-10-02", last_in_ref: "WIR000036000", last_in_by: "JMyers", sentinels: 1337 });
+  const r = await Write._applyOp(supa, { op: "askStuck", pn: "P1", by: "Dylan" }, {});
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const f = supa.T("inv_watch_flags").get(r.key);
+  assert.deepEqual([f.type, f.status, f.qty, f.value, f.ref_nbr, f.created_by, f.emailed_by, f.location], ["STUCK", "emailed", 700, 350, "WIR000036000", "JMyers", "Dylan", "hold"]);
+  assert.ok(f.emailed_at);
+  // Asked again later: the same flag, counted as a follow-up, not a second flag.
+  const again = await Write._applyOp(supa, { op: "askStuck", pn: "P1", by: "Dylan" }, {});
+  assert.equal(again.ok, true);
+  assert.equal(supa.T("inv_watch_flags").size, 1);
+  assert.equal(supa.T("inv_watch_flags").get(r.key).followup_count, 1);
+  // The sync leaves it alone while the stock is still stuck, even though the part is not short...
+  const cfg = I.configFromEnv({}, {});
+  const sp = I.planStuck({ stuckRows: [...supa.T("inv_watch_stuck").values()], parts: new Map([["P1", supa.T("parts").get("P1").data]]), flags: [...supa.T("inv_watch_flags").values()], cfg, nowIso: "2026-12-16T12:00:00Z", todayIso: "2026-12-16" });
+  assert.deepEqual([sp.inserts.length, sp.updates.length], [0, 0]);
+  // ...and marks it fixed once nothing is stuck.
+  const gone = I.planStuck({ stuckRows: [], parts: new Map(), flags: [...supa.T("inv_watch_flags").values()], cfg, nowIso: "2026-12-17T12:00:00Z", todayIso: "2026-12-17" });
+  assert.ok(gone.updates[0].patch.fixed_at && !gone.updates[0].patch.status);
+  // A part with an open hold move: that flag is marked, no new one.
+  supa.T("inv_watch_flags").set("WIR1::P2::HOLD", flagRow({ key: "WIR1::P2::HOLD", pn: "P2", type: "HOLD_IN" }));
+  const h = await Write._applyOp(supa, { op: "askStuck", pn: "P2", by: "Dylan" }, {});
+  assert.equal(h.ok, true);
+  assert.equal(supa.T("inv_watch_flags").get("WIR1::P2::HOLD").status, "emailed");
+  assert.equal(supa.T("inv_watch_flags").size, 2);
+  // Nothing stuck (or inventory mid-refresh): refused, nothing written.
+  const none = await Write._applyOp(supa, { op: "askStuck", pn: "P9", by: "Dylan" }, {});
+  assert.equal(none.ok, false);
+  assert.equal(supa.T("inv_watch_flags").size, 2);
+});
