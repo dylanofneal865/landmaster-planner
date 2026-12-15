@@ -503,6 +503,9 @@ function easternParts(now) {
 // and no open hold-move flag already covers it, so there is always
 // something to mark as sent and to hang the reason on.
 function planStuck({ stuckRows, parts, flags, cfg, nowIso, todayIso }) {
+  // A flag that was withdrawn keeps its key, so a new one never reuses a
+  // key from earlier the same day.
+  const stamp = String(nowIso || "").slice(11, 16).replace(":", "") || "0000";
   const types = (cfg.flagItemTypes || []).map(x => String(x).toLowerCase());
   const inserts = [], updates = [], risks = [];
   const byPn = new Map();
@@ -533,7 +536,7 @@ function planStuck({ stuckRows, parts, flags, cfg, nowIso, todayIso }) {
       keys = [sf.key];
       if (Number(sf.qty) !== stuck) updates.push({ key: sf.key, patch: { qty: stuck, value, updated_at: nowIso } });
     } else {
-      const key = `STUCK::${pn}::${todayIso}`;
+      const key = `STUCK::${pn}::${todayIso}::${stamp}`;
       keys = [key];
       inserts.push({
         key, pn, type: "STUCK", status: "open", ref_nbr: row.last_in_ref || "", tran_date: row.last_in_date || todayIso, created_by: row.last_in_by || "",
@@ -569,7 +572,47 @@ async function readAll(supa, table, cols, orderCol) {
 // 'digest', so whatever sends it (the scheduled task, or a mailbox added
 // later) copies tested wording instead of composing its own. The stuck-
 // stock pass runs first, because parts the line is out of lead the email.
-async function buildDigestState(supa, cfg, contacts, log, now) {
+// SETTLED READ. The inventory sync (every two minutes) deletes
+// part_locations and inserts it again, in batches. A read inside that
+// window sees a fraction of the parts, which would look like "nothing is
+// stuck any more" for everything missing. Each row of the view carries
+// `sentinels`, the number of parts with a warehouse row in the same
+// snapshot; a read is accepted only when that count is within 2% of the
+// last accepted one. A count that stays low for half an hour is taken as
+// real and becomes the new baseline.
+function stuckReadSettled(rows, baseline) {
+  const base = Number(baseline) || 0;
+  if (!rows.length) return { ok: base === 0, sentinels: 0 };
+  const n = Number(rows[0].sentinels);
+  if (!Number.isFinite(n)) return { ok: true, sentinels: null };        // older view: no count to check
+  return { ok: base === 0 || n >= base * 0.98, sentinels: n };
+}
+async function readStuckSettled(supa, mem, log, opts) {
+  const o = opts || {};
+  const tries = o.tries || 4, waitMs = o.waitMs == null ? 4000 : o.waitMs;
+  let last = null;
+  for (let i = 0; i < tries; i++) {
+    const rows = await readAll(supa, "inv_watch_stuck", "*", "pn");
+    last = stuckReadSettled(rows, mem.stuckBaseline);
+    if (last.ok) {
+      if (last.sentinels != null) mem.stuckBaseline = last.sentinels;
+      mem.stuckLowSince = null;
+      return { ok: true, rows, sentinels: last.sentinels };
+    }
+    if (i < tries - 1 && waitMs) await new Promise(r => setTimeout(r, waitMs));
+  }
+  const nowMs = Date.now();
+  if (!mem.stuckLowSince) mem.stuckLowSince = new Date(nowMs).toISOString();
+  else if (nowMs - Date.parse(mem.stuckLowSince) > 30 * 60000) {
+    log(`stuck stock: ${last.sentinels} parts with a warehouse row for 30 minutes (was ${mem.stuckBaseline}); taking it as real`);
+    mem.stuckBaseline = last.sentinels; mem.stuckLowSince = null;
+    return { ok: true, rows: await readAll(supa, "inv_watch_stuck", "*", "pn"), sentinels: last.sentinels };
+  }
+  log(`stuck stock: read ${last.sentinels} of about ${mem.stuckBaseline} parts (inventory is mid-refresh); nothing changed this run`);
+  return { ok: false, rows: [], sentinels: last.sentinels };
+}
+
+async function buildDigestState(supa, cfg, contacts, log, now, mem, readOpts) {
   const nowIso = (now || new Date()).toISOString();
   const et = easternParts(now || new Date());
   let all = [];
@@ -580,9 +623,15 @@ async function buildDigestState(supa, cfg, contacts, log, now) {
     if (!data || data.length < 1000) break;
   }
   // Stuck stock. If the view is not there yet the email still goes out
-  // without the "needed on the line" section.
-  let stuckRows = [], stuckErr = null;
-  try { stuckRows = await readAll(supa, "inv_watch_stuck", "*", "pn"); } catch (err) { stuckErr = (err && err.message) || String(err); log(`stuck stock not read: ${stuckErr}`); }
+  // without the "needed on the line" section. If the read is not a
+  // settled one, this run changes nothing: no flag is opened or closed
+  // and the stored email is left as it was.
+  let stuckRows = [], stuckErr = null, sentinels = null;
+  try {
+    const rd = await readStuckSettled(supa, mem || {}, log, readOpts);
+    if (!rd.ok) return null;
+    stuckRows = rd.rows; sentinels = rd.sentinels;
+  } catch (err) { stuckErr = (err && err.message) || String(err); log(`stuck stock not read: ${stuckErr}`); }
   const pns = [...new Set(all.map(f => f.pn).concat(stuckRows.map(r => r.pn)))];
   const parts = new Map();
   const coverByPn = {};
@@ -620,7 +669,7 @@ async function buildDigestState(supa, cfg, contacts, log, now) {
     to: (contacts && contacts.to) || [], cc: (contacts && contacts.cc) || [],
     subject: mail.subject, body: mail.body, lines: mail.lines, count: mail.count,
     counts: { urgent: pick.urgent.length, fresh: pick.fresh.length, followUps: pick.followUps.length, notFixed: pick.notFixed.length, forOwner: pick.forOwner.length, open: all.length,
-      out: lvl("out"), runningOut: lvl("urgent"), short: lvl("short"), stuckError: stuckErr },
+      out: lvl("out"), runningOut: lvl("urgent"), short: lvl("short"), stuckError: stuckErr, sentinels },
     // Parts the line is out of, or about to be, with stock stuck. The task
     // that sends the email tells purchasing about each new one the same day.
     urgent: sp.risks.filter(r => r.level === "out" || r.level === "urgent").slice(0, 40).map(r => ({ pn: r.pn, desc: r.desc, level: r.level, avail: r.avail, daily: r.daily, cover: r.cover, stuck: r.stuck, coverIfReleased: r.coverIfReleased, inHold: r.inHold, lastRef: r.lastRef, lastDate: r.lastDate, createdBy: r.createdBy, keys: r.keys })),
@@ -777,8 +826,8 @@ async function runLeased({ o, e, log, supa, t0, bail, state, sync }) {
     let inbox = { applied: 0, failed: 0 }, digestCount = null;
     try {
       inbox = await processInbox(supa, log);
-      const dg = await buildDigestState(supa, cfg, state.config && state.config.contacts, log, o.now);
-      digestCount = dg.counts;
+      const dg = await buildDigestState(supa, cfg, state.config && state.config.contacts, log, o.now, sync, o.stuckRead);
+      digestCount = dg ? dg.counts : { skipped: "inventory mid-refresh" };
     } catch (err) {
       // The flags are already saved; a digest problem must not fail the sync.
       log(`inbox/digest step failed: ${(err && err.message) || err}`);
@@ -866,4 +915,4 @@ exports.handler = _guard(HB, async (event) => {
 exports._runInvWatchSync = runInvWatchSync;
 exports._clientFromEnv = clientFromEnv;
 exports._probe = probe;
-exports._internals = { processInbox, buildDigestState, planStuck, easternParts, discoverMap, parseEntry, splitEntries, detectFieldMap, normalizeRow, windowFilter, planFlags, configFromEnv, pullWindow, probe, nextMonthIso, addDaysIso, FIELD_CANDIDATES, REQUIRED };
+exports._internals = { processInbox, buildDigestState, planStuck, stuckReadSettled, readStuckSettled, easternParts, discoverMap, parseEntry, splitEntries, detectFieldMap, normalizeRow, windowFilter, planFlags, configFromEnv, pullWindow, probe, nextMonthIso, addDaysIso, FIELD_CANDIDATES, REQUIRED };
