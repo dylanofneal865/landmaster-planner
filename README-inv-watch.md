@@ -146,3 +146,22 @@ The daily email leads with "Needed on the line now" (out and urgent
 parts, repeated every day until fixed), then one numbered item per
 document. Each stored line carries `keys` (every flag it covers) and
 `action` (`emailed` the first time, `followup` after).
+
+## Draft selected, and replies to emails drafted from the tab (12/15/2026)
+
+Every row on In hold now, Documents and Adjusted in has a tick-box. Ticks
+stay as you switch tabs; **Draft selected** puts everything ticked into
+one numbered email (parts in hold, then documents, then adjust-ins), up
+to 50 items. Its subject ends with the date and time so a reply can be
+told apart from the daily email. A part nobody had flagged starts being
+tracked when it is asked about (writer op `askStuck`).
+
+Every email drafted from the tab (one part, one document, a selection,
+or today's email) is kept in `inv_watch_inbox` as `manual_sent`, word
+for word with the flags behind each line (writer op `recordSent`). The
+scheduled task matches inventory's replies to those subjects and files
+the reasons the same way it does for the daily email.
+
+A mailto link longer than about 1,900 characters opens with the address
+and subject only and puts the body on the clipboard, because Outlook
+cuts long links off.

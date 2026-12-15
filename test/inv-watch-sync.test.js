@@ -675,3 +675,21 @@ test("asking about stuck stock on a part with nothing open starts tracking it, a
   assert.equal(none.ok, false);
   assert.equal(supa.T("inv_watch_flags").size, 2);
 });
+
+test("an email drafted from the tab is kept word for word, with the flags behind each line, for reply filing", async () => {
+  const supa = mockSupa();
+  const lines = [{ n: 1, section: "parts", action: "emailed", keys: ["K1"], items: [{ key: "K1", pn: "16U00002" }], pn: "16U00002", ref_nbr: "WIR000043929" },
+    { n: 2, section: "docs", action: "followup", keys: ["K2", "K3"], items: [{ key: "K2", pn: "A" }, { key: "K3", pn: "B" }], ref_nbr: "WIA1" }, { n: 3, keys: [] }];
+  const r = await Write._applyOp(supa, { op: "recordSent", subject: "Adjustments and hold moves to look into - 12/15 2:45 PM", body: "Good afternoon,\n\n1. ...\n\nThank you,", lines, to: ["inventory@whisperev.com", "nope"], date: "2026-12-15", kind: "selection", by: "Dylan" }, {});
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const row = [...supa.T("inv_watch_inbox").values()][0];
+  assert.equal(row.action, "manual_sent");
+  const t = JSON.parse(row.text);
+  assert.deepEqual([t.date, t.subject, t.kind, t.to.length, t.lines.length, t.lines[1].keys, t.lines[1].items[1].pn], ["2026-12-15", "Adjustments and hold moves to look into - 12/15 2:45 PM", "selection", 2, 2, ["K2", "K3"], "B"]);
+  // The sync leaves it alone: it is a record, not a change to a flag.
+  const p = await I.processInbox(supa, () => {});
+  assert.deepEqual([p.applied, p.failed], [0, 0]);
+  assert.equal(row.processed_at, undefined);
+  assert.equal((await Write._applyOp(supa, { op: "recordSent", subject: "", body: "x", lines }, {})).ok, false);
+  assert.equal((await Write._applyOp(supa, { op: "recordSent", subject: "S", body: "x", lines: [{ n: 1, keys: [] }] }, {})).ok, false);
+});

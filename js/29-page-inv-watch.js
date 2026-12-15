@@ -37,7 +37,9 @@ const IW_STATE = {
   loading: false, error: null, setupMissing: false,
   view: "risk",              // risk | docs | adjin | closed
   filter: "open",            // documents: open | notsent | followup | answered | all
-  search: "", scope: "all",   // in hold now: all | now (out or within 5 days) | short (under lead time)
+  search: "", scope: "all",
+  sel: null,                 // { parts: Set(pn), docs: Set(doc id), flags: Set(flag key) } -- "Draft selected"
+  _shown: { parts: [], docs: [], flags: [] },   // in hold now: all | now (out or within 5 days) | short (under lead time)
   heartbeat: null, sync: null, config: null,
   summary: null, summaryOpen: false, summaryLoading: false,
   lastLoadAt: 0, drawer: null,
@@ -296,17 +298,54 @@ function _iwDocVisible(d) {
 /* ---------------- actions ---------------- */
 
 async function _iwAfterWrite(msg) { await _iwLoad(); if (msg) showToast(msg, "ok"); if (CURRENT_ROUTE === "inv-watch") refresh(); }
+// Outlook cuts a mailto link off at around 2,000 characters. A longer
+// email opens with the address and subject only, and its body goes on the
+// clipboard to paste.
+const IW_MAILTO_MAX = 1900;
+function _iwOpenMail(subject, body, c) {
+  const max = (typeof window !== "undefined" && window.IW_MAILTO_MAX_OVERRIDE) || IW_MAILTO_MAX;
+  const url = (typeof _buildMailtoUrl === "function") ? _buildMailtoUrl(subject, body, c.to, c.cc) : "";
+  if (url.length <= max) { _openMailDraft(subject, body, c); return; }
+  const open = () => { try { const a = document.createElement("a"); a.href = _buildMailtoUrl(subject, "", c.to, c.cc); document.body.appendChild(a); a.click(); a.remove(); } catch (_) {} };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(body).then(
+      () => { open(); showToast("The email is long, so its body is on your clipboard. Click in the body of the new email and paste (Ctrl+V).", "ok", "Draft email", 12000); },
+      () => _followupCopyModal(subject, body, c.to, c.cc));
+  } else _followupCopyModal(subject, body, c.to, c.cc);
+}
 function _iwMail(e) {
   const c = _iwContacts();
   if (!c.to.length) showToast("No inventory address saved. Add it under Send to on this page.", "warn", "Draft email");
-  _openMailDraft(e.subject, e.body, c);
+  _iwOpenMail(e.subject, e.body, c);
+  return c;
 }
-async function _iwMarkSent(flags, forceFollowUp) {
-  const live = flags.filter(f => f.status !== "closed");
+// Every email drafted here is kept word for word with the flags behind
+// each line, so the scheduled task can match inventory's reply to it.
+function _iwLineFor(flags, extra) {
+  const live = (flags || []).filter(f => f && f.key);
+  return Object.assign({ n: 1, section: "single", action: live.length && live.every(f => f.emailed_at) ? "followup" : "emailed",
+    keys: live.map(f => f.key), items: live.map(f => ({ key: f.key, pn: f.pn })) }, extra || {});
+}
+function _iwRecordWrite(e, lines, kind, c) {
+  const cc = c || _iwContacts();
+  return { op: "recordSent", subject: e.subject, body: e.body, lines: (lines || []).filter(l => l.keys && l.keys.length), to: cc.to, cc: cc.cc, date: _iwTodayIso(), kind, by: _iwBy() };
+}
+// Marks flags as asked. First time: "emailed". Already asked: a follow-up
+// (only when forceFollowUp, or when every flag was asked before).
+function _iwSentWrites(flags, forceFollowUp) {
+  const seen = new Map();
+  for (const f of flags || []) if (f && f.key && f.status !== "closed" && !seen.has(f.key)) seen.set(f.key, f);
+  const live = [...seen.values()];
   const first = live.filter(f => !f.emailed_at).map(f => f.key), again = live.filter(f => f.emailed_at).map(f => f.key);
   const writes = [];
-  if (first.length) writes.push({ op: "emailed", keys: first, by: _iwBy() });
-  if (again.length && (forceFollowUp || !first.length)) writes.push({ op: "emailed", keys: again, by: _iwBy(), followUp: true });
+  const chunks = (arr) => { const out = []; for (let i = 0; i < arr.length; i += 200) out.push(arr.slice(i, i + 200)); return out; };
+  for (const keys of chunks(first)) writes.push({ op: "emailed", keys, by: _iwBy() });
+  if (forceFollowUp || !first.length) for (const keys of chunks(again)) writes.push({ op: "emailed", keys, by: _iwBy(), followUp: true });
+  return writes;
+}
+async function _iwMarkSent(flags, forceFollowUp, record) {
+  const writes = _iwSentWrites(flags, forceFollowUp);
+  if (record && record.lines && record.lines.length) writes.push(record);
   if (!writes.length) return;
   try { await _iwPost(writes); await _iwAfterWrite(); }
   catch (err) { showToast(`Drafted, but could not mark it as sent: ${err.message}`, "warn"); }
@@ -314,37 +353,129 @@ async function _iwMarkSent(flags, forceFollowUp) {
 async function _iwDraftRisk(pn) {
   const r = _iwBuild().risks.find(x => x.pn === pn);
   if (!r) { showToast("Not on the list any more. Reload the page.", "warn"); return; }
-  _iwMail(InvWatch.emailForRisk(r, {}));
-  if (r.flags.length) { await _iwMarkSent(r.flags, true); return; }
+  const e = InvWatch.emailForRisk(r, {});
+  const c = _iwMail(e);
+  if (r.flags.length) { await _iwMarkSent(r.flags, true, _iwRecordWrite(e, [_iwLineFor(r.flags, { pn, ref_nbr: r.lastRef || null })], "single", c)); return; }
   // Nothing open on this part yet: asking about it starts tracking it.
-  try { await _iwPost([{ op: "askStuck", pn, by: _iwBy() }]); await _iwAfterWrite(); }
-  catch (err) { showToast(`Drafted, but could not mark it as asked: ${err.message}`, "warn", "Draft email", 9000); }
+  try {
+    const res = await _iwPost([{ op: "askStuck", pn, by: _iwBy() }]);
+    const key = res && res.results && res.results[0] && res.results[0].key;
+    if (key) await _iwPost([_iwRecordWrite(e, [_iwLineFor([{ key, pn }], { pn, ref_nbr: r.lastRef || null, action: "emailed" })], "single", c)]);
+    await _iwAfterWrite();
+  } catch (err) { showToast(`Drafted, but could not mark it as asked: ${err.message}`, "warn", "Draft email", 9000); }
 }
 async function _iwDraftDoc(id, followUp) {
   const d = _iwBuild().docs.find(x => x.id === id);
   if (!d) { showToast("Document not found. Reload the page.", "warn"); return; }
   const live = d.flags.filter(f => f.status !== "closed");
-  _iwMail(InvWatch.emailForDoc(d, { flags: live, followUp: !!followUp }));
-  await _iwMarkSent(live, !!followUp);
+  const e = InvWatch.emailForDoc(d, { flags: live, followUp: !!followUp });
+  const c = _iwMail(e);
+  await _iwMarkSent(live, !!followUp, _iwRecordWrite(e, [_iwLineFor(live, { ref_nbr: d.ref_nbr, pn: live.length === 1 ? live[0].pn : null })], "single", c));
 }
 async function _iwDraftFlag(key, followUp) {
   const f = (IW_STATE.flags || []).find(x => x.key === key);
   if (!f) { showToast("Not found. Reload the page.", "warn"); return; }
-  _iwMail(InvWatch.emailFor(f, { followUp: !!followUp }));
-  await _iwMarkSent([f], !!followUp);
+  const e = InvWatch.emailFor(f, { followUp: !!followUp });
+  const c = _iwMail(e);
+  await _iwMarkSent([f], !!followUp, _iwRecordWrite(e, [_iwLineFor([f], { ref_nbr: f.ref_nbr, pn: f.pn })], "single", c));
 }
 // Today's email, word for word what the planner stored for the daily send.
 async function _iwDraftDigest() {
   const dg = IW_STATE.digest;
   if (!dg || !dg.count) { showToast("Nothing to send right now.", "warn"); return; }
-  _openMailDraft(dg.subject, dg.body, { to: (dg.to && dg.to.length) ? dg.to : _iwContacts().to, cc: dg.cc || [] });
+  const c = { to: (dg.to && dg.to.length) ? dg.to : _iwContacts().to, cc: dg.cc || [] };
+  _iwOpenMail(dg.subject, dg.body, c);
   const first = [], again = [];
   for (const l of dg.lines || []) for (const k of (l.keys || (l.key ? [l.key] : []))) (l.action === "followup" ? again : first).push(k);
   const writes = [];
   if (first.length) writes.push({ op: "emailed", keys: first, by: _iwBy() });
   if (again.length) writes.push({ op: "emailed", keys: again, by: _iwBy(), followUp: true });
-  try { if (writes.length) await _iwPost(writes); await _iwAfterWrite(`Drafted today's email: ${dg.count} item${dg.count === 1 ? "" : "s"}`); }
+  writes.push(_iwRecordWrite({ subject: dg.subject, body: dg.body }, dg.lines || [], "daily", c));
+  try { await _iwPost(writes); await _iwAfterWrite(`Drafted today's email: ${dg.count} item${dg.count === 1 ? "" : "s"}`); }
   catch (err) { showToast(`Drafted, but could not mark it as sent: ${err.message}`, "warn"); }
+}
+
+/* ---------------- draft selected ---------------- */
+
+const IW_SEL_MAX = 50;      // a longer email is hard to answer by number
+function _iwSel() { if (!IW_STATE.sel) IW_STATE.sel = { parts: new Set(), docs: new Set(), flags: new Set() }; return IW_STATE.sel; }
+function _iwSelCount() { const s = _iwSel(); return s.parts.size + s.docs.size + s.flags.size; }
+function _iwSelBarHtml() {
+  const s = _iwSel(), n = _iwSelCount();
+  if (!n) return "";
+  const pl = (k, one, many) => k ? `${k} ${k === 1 ? one : many}` : "";
+  const bits = [pl(s.parts.size, "part in hold", "parts in hold"), pl(s.docs.size, "document", "documents"), pl(s.flags.size, "adjust-in", "adjust-ins")].filter(Boolean).join(", ");
+  return `<span class="bold">${n} selected</span><span class="dim tiny">${esc(bits)} · ticks stay as you switch tabs, so one email can hold all three</span><span class="flex-1"></span>
+    <button class="btn primary sm" onclick="_iwDraftSelected()">Draft selected (${n})</button><button class="btn ghost sm" onclick="_iwClearSel()">Clear</button>`;
+}
+function _iwPaintSel() {
+  const el = typeof document !== "undefined" && document.getElementById("iw-selbar");
+  if (!el) return;
+  el.innerHTML = _iwSelBarHtml();
+  el.style.display = _iwSelCount() ? "" : "none";
+  for (const k of ["parts", "docs", "flags"]) {
+    const all = document.querySelector(`input[data-iw-all="${k}"]`);
+    if (all) { const shown = (IW_STATE._shown[k] || []); all.checked = shown.length > 0 && shown.every(id => _iwSel()[k].has(id)); }
+  }
+}
+function _iwToggleSel(kind, id, on) {
+  const set = _iwSel()[kind];
+  if (!set) return;
+  if (on && !set.has(id)) {
+    if (_iwSelCount() >= IW_SEL_MAX) { showToast(`${IW_SEL_MAX} is the most one email holds. Draft these first.`, "warn", "Draft selected"); refresh(); return; }
+    set.add(id);
+  } else if (!on) set.delete(id);
+  _iwPaintSel();
+}
+function _iwSelAll(kind, on) {
+  const set = _iwSel()[kind], shown = IW_STATE._shown[kind] || [];
+  if (!set) return;
+  if (!on) { for (const id of shown) set.delete(id); refresh(); return; }
+  let added = 0, capped = false;
+  for (const id of shown) {
+    if (set.has(id)) continue;
+    if (_iwSelCount() >= IW_SEL_MAX) { capped = true; break; }
+    set.add(id); added++;
+  }
+  if (capped) showToast(`Selected the first ${added} shown. ${IW_SEL_MAX} is the most one email holds.`, "warn", "Draft selected", 8000);
+  refresh();
+}
+function _iwClearSel(silent) { IW_STATE.sel = null; if (!silent) refresh(); }
+function _iwCk(kind, id) {
+  return `<td class="iw-ck" onclick="event.stopPropagation()"><input type="checkbox" data-k="${kind}" data-id="${esc(id)}" ${_iwSel()[kind].has(id) ? "checked" : ""} onchange="_iwToggleSel(this.dataset.k, this.dataset.id, this.checked)"></td>`;
+}
+function _iwCkHead(kind) {
+  const shown = IW_STATE._shown[kind] || [];
+  const all = shown.length > 0 && shown.every(id => _iwSel()[kind].has(id));
+  return `<th class="iw-ck"><input type="checkbox" title="Select all shown (up to ${IW_SEL_MAX})" data-iw-all="${kind}" ${all ? "checked" : ""} onchange="_iwSelAll('${kind}', this.checked)"></th>`;
+}
+// One numbered email for everything ticked, in every tab.
+async function _iwDraftSelected() {
+  const s = _iwSel(), b = _iwBuild();
+  const cov = (pn) => { const p = b.parts.get(pn); const d = p ? Number(p.daily) : 0; return (p && d > 0) ? Math.max(0, Number(p.onHand) || 0) / d : 1e9; };
+  const parts = b.risks.filter(r => s.parts.has(r.pn)).map(r => Object.assign({}, r, { action: r.flags.length && r.flags.every(f => f.emailed_at) ? "followup" : "emailed" }));
+  const docs = b.docs.filter(d => s.docs.has(d.id)).map(d => ({ doc: d, flags: d.flags.filter(f => f.status !== "closed").sort((a, c) => (cov(a.pn) - cov(c.pn)) || ((Number(c.value) || 0) - (Number(a.value) || 0))) })).filter(it => it.flags.length);
+  const flags = b.adjIn.filter(f => s.flags.has(f.key));
+  if (!parts.length && !docs.length && !flags.length) { showToast("Nothing ticked is still open. Reload the page.", "warn", "Draft selected"); _iwClearSel(); return; }
+  const e = InvWatch.buildSelection({ parts, docs, flags }, { now: new Date() });
+  const c = _iwMail(e);
+  try {
+    // Parts nobody has asked about yet start being tracked now.
+    const untracked = parts.filter(r => !r.flags.length);
+    const newKeys = {};
+    if (untracked.length) {
+      const res = await _iwPost(untracked.map(r => ({ op: "askStuck", pn: r.pn, by: _iwBy() })));
+      (res.results || []).forEach((x, i) => { if (x && x.key) newKeys[untracked[i].pn] = x.key; });
+    }
+    const lines = e.lines.map(l => (l.section === "parts" && !l.keys.length && newKeys[l.pn])
+      ? Object.assign({}, l, { keys: [newKeys[l.pn]], key: newKeys[l.pn], items: [{ key: newKeys[l.pn], pn: l.pn }] }) : l);
+    const asked = parts.filter(r => r.flags.length).flatMap(r => r.flags).concat(docs.flatMap(it => it.flags), flags);
+    const writes = _iwSentWrites(asked, true);
+    writes.push(_iwRecordWrite(e, lines, "selection", c));
+    await _iwPost(writes);
+    _iwClearSel(true);
+    await _iwAfterWrite(`Drafted ${e.count} item${e.count === 1 ? "" : "s"} in one email. Each is marked as asked.`);
+  } catch (err) { showToast(`Drafted, but could not mark everything as asked: ${err.message}`, "warn", "Draft selected", 9000); }
 }
 function _iwDrawerKeys() { return (IW_STATE.drawer && IW_STATE.drawer.keys) || []; }
 async function _iwAnswer() {
@@ -561,6 +692,7 @@ function _iwPill(s) { return `<span class="pill ${s.cls}" style="font-size:9px;w
 function _iwRiskRows(list) {
   return list.map(r => `
     <tr class="${r.level === "out" ? "iw-out" : r.level === "urgent" ? "iw-due" : r.level === "short" ? "iw-short" : ""}" style="cursor:pointer" onclick="_iwOpenPart('${esc(r.pn)}')">
+      ${_iwCk("parts", r.pn)}
       <td class="mono">${esc(r.pn)}<div class="dim tiny" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.desc)}">${esc(r.desc)}</div></td>
       <td class="right num ${r.avail <= 0 ? "text-crit bold" : ""}">${fmtNum(r.avail)}</td>
       <td class="right num">${fmtNum(r.daily, 1)}</td>
@@ -592,7 +724,8 @@ function renderInvWatch() {
   const dg = IW_STATE.digest;
   const tab = (id, label, n, hot) => `<button class="btn sm ${IW_STATE.view === id ? "primary" : "ghost"}" onclick="_iwSetView('${id}')">${label}${n == null ? "" : ` <span class="${hot && n ? "text-crit bold" : ""}">(${n})</span>`}</button>`;
   const chip = (id, label, n) => `<button class="btn xs ${IW_STATE.filter === id ? "primary" : "ghost"}" onclick="_iwSetFilter('${id}')">${label}${n == null ? "" : ` (${n})`}</button>`;
-  const riskHead = `<thead><tr><th>Part</th><th class="right">Available</th><th class="right" title="Use per workday">Use / day</th><th class="right" title="Available ÷ use per workday. Open POs are not counted: see the next column.">Days left</th><th class="right" title="The next open PO line for this part">Next PO</th><th class="right">Lead time</th><th class="right" title="On hand in the warehouse but in no usable location">Stuck</th><th class="right" title="Days of use if the stuck stock were usable">If released</th><th>Where it is</th><th>Asked</th><th></th></tr></thead>`;
+  IW_STATE._shown = { parts: held.map(r => r.pn), docs: docsVisible.map(d => d.id), flags: adjVisible.map(f => f.key) };
+  const riskHead = `<thead><tr>${_iwCkHead("parts")}<th>Part</th><th class="right">Available</th><th class="right" title="Use per workday">Use / day</th><th class="right" title="Available ÷ use per workday. Open POs are not counted: see the next column.">Days left</th><th class="right" title="The next open PO line for this part">Next PO</th><th class="right">Lead time</th><th class="right" title="On hand in the warehouse but in no usable location">Stuck</th><th class="right" title="Days of use if the stuck stock were usable">If released</th><th>Where it is</th><th>Asked</th><th></th></tr></thead>`;
 
   let body = "";
   if (ready && IW_STATE.view === "risk") {
@@ -605,8 +738,9 @@ function renderInvWatch() {
   } else if (ready && IW_STATE.view === "adjin") {
     body = adjVisible.length === 0 ? `<div class="empty"><div class="empty-title muted">Nothing here</div><div class="empty-msg">No adjust-in is waiting on a count.</div></div>` : `
       <div class="dim tiny" style="margin:2px 0 6px">The planner is counting on these pieces. If they are not really there, the part runs out sooner than it shows. A count settles it.</div>
-      <div class="tbl-wrap"><table class="tbl iw-table"><thead><tr><th>Part</th><th>Adjusted in</th><th class="right">Available</th><th class="right" title="Workdays of cover as the planner sees it">Cover now (d)</th><th class="right" title="Workdays of cover if the adjusted-in pieces are not there">If not real (d)</th><th class="right">Lead time</th><th>Asked</th><th></th></tr></thead><tbody>
+      <div class="tbl-wrap"><table class="tbl iw-table"><thead><tr>${_iwCkHead("flags")}<th>Part</th><th>Adjusted in</th><th class="right">Available</th><th class="right" title="Workdays of cover as the planner sees it">Cover now (d)</th><th class="right" title="Workdays of cover if the adjusted-in pieces are not there">If not real (d)</th><th class="right">Lead time</th><th>Asked</th><th></th></tr></thead><tbody>
       ${adjVisible.map(f => `<tr class="${f.thin ? "iw-due" : ""}" style="cursor:pointer" onclick="_iwOpenPart('${esc(f.pn)}')">
+        ${_iwCk("flags", f.key)}
         <td class="mono">${esc(f.pn)}<div class="dim tiny" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(f.desc)}</div></td>
         <td>${_iwWhat(f)} <span class="dim tiny">· ${fmtMoney(f.value)}</span><div class="dim tiny"><span class="mono">${esc(f.ref_nbr)}</span> · ${esc(_iwMd(f.tran_date))} · ${esc(f.created_by || "unknown")}</div></td>
         <td class="right num">${f.avail == null ? "—" : fmtNum(f.avail)}</td>
@@ -621,8 +755,9 @@ function renderInvWatch() {
     body = `
       <div class="iw-bar" style="margin-top:0">${chip("open", "All open", b.docs.length)}${chip("notsent", "Not asked", b.docs.filter(d => d.notEmailed).length)}${chip("followup", "No answer", b.docs.filter(d => d.standing.followUp).length)}${chip("answered", "Reason in", b.docs.filter(d => d.standing.reasons > 0).length)}</div>
       ${docsVisible.length === 0 ? `<div class="empty"><div class="empty-title muted">Nothing here</div><div class="empty-msg">${b.docs.length === 0 ? "No open documents." : "No documents match."}</div></div>` : `
-      <div class="tbl-wrap"><table class="tbl iw-table"><thead><tr><th>Document</th><th>What</th><th class="right">$</th><th class="right" title="Fewest workdays of cover among its parts">Tightest part (d)</th><th>Asked</th><th class="right">Open (d)</th><th></th></tr></thead><tbody>
+      <div class="tbl-wrap"><table class="tbl iw-table"><thead><tr>${_iwCkHead("docs")}<th>Document</th><th>What</th><th class="right">$</th><th class="right" title="Fewest workdays of cover among its parts">Tightest part (d)</th><th>Asked</th><th class="right">Open (d)</th><th></th></tr></thead><tbody>
       ${docsVisible.map(d => `<tr class="${d.standing.followUp ? "iw-due" : ""}" style="cursor:pointer" onclick="_iwOpenDoc('${esc(d.id)}')">
+        ${_iwCk("docs", d.id)}
         <td class="mono">${esc(d.ref_nbr)}<div class="dim tiny">${esc(_iwMd(d.tran_date))} · ${esc(d.created_by || "unknown")}</div></td>
         <td>${d.kind === "hold" ? `${d.parts} part${d.parts === 1 ? "" : "s"} moved to ${esc(d.to || "hold")}` : `${d.parts} part${d.parts === 1 ? "" : "s"} adjusted`} <span class="dim tiny">· ${fmtNum(d.pieces)} pcs</span><div class="dim tiny" style="max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${d.flags.slice(0, 6).map(f => esc(f.pn)).join(", ")}${d.parts > 6 ? ` +${d.parts - 6}` : ""}</div></td>
         <td class="right num">${fmtMoney(d.value)}</td>
@@ -656,6 +791,9 @@ function renderInvWatch() {
       tr.iw-out td:first-child { box-shadow: inset 4px 0 0 var(--crit,#dc2626); }
       tr.iw-due td:first-child { box-shadow: inset 3px 0 0 var(--warn,#d97706); }
       tr.iw-short td:first-child { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--warn,#d97706) 45%, transparent); }
+      .iw-ck { width:28px; text-align:center; }
+      .iw-ck input { cursor:pointer; width:15px; height:15px; }
+      .iw-selbar { position:sticky; top:0; z-index:4; display:flex; gap:10px; align-items:center; flex-wrap:wrap; padding:8px 12px; margin:4px 0 8px; border:1px solid var(--accent); border-radius:6px; background:var(--bg-2); }
       tr.iw-hit td { background: color-mix(in srgb, var(--warn,#d97706) 14%, transparent); }
     </style>
     <div class="page" data-page="inv-watch">
@@ -690,12 +828,13 @@ function renderInvWatch() {
         <span class="muted tiny">Send to</span><input class="input" style="width:230px" placeholder="inventory@…" value="${esc(c.to.join(", "))}" onchange="_iwSetContacts('to', this.value)">
         <span class="muted tiny">CC</span><input class="input" style="width:170px" value="${esc(c.cc.join(", "))}" onchange="_iwSetContacts('cc', this.value)">
       </div>
+      <div id="iw-selbar" class="iw-selbar" style="${_iwSelCount() ? "" : "display:none"}">${_iwSelBarHtml()}</div>
       ${body}`}
     </div>`;
 }
 
 if (typeof window !== "undefined") {
-  Object.assign(window, { _iwOpenPart, _iwOpenDoc, _iwDraftRisk, _iwDraftDoc, _iwDraftFlag, _iwDraftDigest, _iwAnswer, _iwClose, _iwReopen, _iwRunNow, _iwProbe, _iwReload, _iwSetView, _iwSetFilter, _iwSetSearch, _iwSetContacts, _iwSetScope, _iwToggleSummary, _iwDraftSummary });
+  Object.assign(window, { _iwOpenPart, _iwOpenDoc, _iwDraftRisk, _iwDraftDoc, _iwDraftFlag, _iwDraftDigest, _iwAnswer, _iwClose, _iwReopen, _iwRunNow, _iwProbe, _iwReload, _iwSetView, _iwSetFilter, _iwSetSearch, _iwSetContacts, _iwSetScope, _iwToggleSel, _iwSelAll, _iwClearSel, _iwDraftSelected, _iwToggleSummary, _iwDraftSummary });
   if (!window.__iwTimer) {
     window.__iwTimer = setInterval(_iwTick, 60000);
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", _iwTick);

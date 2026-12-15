@@ -19,11 +19,13 @@
 //   { op: "close",    key, by, noFixNeeded? }      needs reason; needs fix or noFixNeeded
 //   { op: "reopen",   key, by }
 //   { op: "setConfig", config: { holdLocations?, minUnits?, minUsd?, flagLookbackDays?, historyComplete?, historyStart? } }
+//   { op: "recordSent", subject, body, lines, to, cc, date, kind, by }   keep an email drafted from the tab so its reply can be filed
 //   { op: "askStuck", pn, by }                     inventory was asked about stuck stock on a part: mark its open flags, or open one
 //   { op: "rescan" }                               look at every candidate part in the flag window again on the next run
 //   { op: "runNow", by }                           turn the sync on (first time) and start a run now
 //
-// Writes ONLY inv_watch_flags and inv_watch_state. Never Acumatica.
+// Writes ONLY inv_watch_flags, inv_watch_state and (recordSent) one
+// inv_watch_inbox row per drafted email. Never Acumatica.
 
 const { createClient } = require("@supabase/supabase-js");
 
@@ -81,6 +83,26 @@ async function applyOp(supa, w, ctx) {
       const { error: iErr } = await supa.from("inv_watch_flags").insert(flag);
       if (iErr) return { ok: false, error: iErr.message };
       return { ok: true, op, key, updated: 1 };
+    }
+    // An email Dylan drafted from the tab. Kept word for word with the flag
+    // behind each numbered line, so the scheduled task can match
+    // inventory's reply to it and file the reasons. Flags are marked as
+    // asked by their own "emailed" writes; this row is the record only.
+    if (op === "recordSent") {
+      const subject = clean(w.subject, 255), body = String(w.body == null ? "" : w.body).slice(0, 60000);
+      const date = /^\d{4}-\d{2}-\d{2}$/.test(String(w.date || "")) ? String(w.date) : now.slice(0, 10);
+      if (!subject || !body.trim()) return { ok: false, error: "subject and body required" };
+      const list = (v) => (Array.isArray(v) ? v : []).map(x => clean(x, 120)).filter(Boolean).slice(0, 10);
+      const lines = (Array.isArray(w.lines) ? w.lines : []).slice(0, 200).map(l => {
+        const keys = (Array.isArray(l && l.keys) ? l.keys : []).map(k => clean(k, 200)).filter(Boolean).slice(0, 200);
+        const items = (Array.isArray(l && l.items) ? l.items : []).slice(0, 200).map(it => ({ key: clean(it && it.key, 200), pn: clean(it && it.pn, 80) })).filter(it => it.key);
+        return { n: Number(l && l.n) || 0, section: clean(l && l.section, 20), action: clean(l && l.action, 20), keys, items, key: keys[0] || null, pn: clean(l && l.pn, 80) || null, ref_nbr: clean(l && l.ref_nbr, 40) || null };
+      }).filter(l => l.n > 0 && l.keys.length);
+      if (!lines.length) return { ok: false, error: "lines required" };
+      const text = JSON.stringify({ date, subject, to: list(w.to), cc: list(w.cc), body, lines, kind: clean(w.kind, 20) || "tab" });
+      const { data, error } = await supa.from("inv_watch_inbox").insert({ action: "manual_sent", by, text }).select("id");
+      if (error) return { ok: false, error: error.message };
+      return { ok: true, op, id: data && data[0] && data[0].id };
     }
     if (op === "answer" || op === "close" || op === "reopen") {
       const key = clean(w.key, 200);

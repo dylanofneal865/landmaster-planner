@@ -439,3 +439,27 @@ test("picking the daily email: the line's needs first and every day, then docume
   assert.deepEqual(W.emailViolations(d.body), []);
   assert.equal(d.count, 7);
 });
+
+test("draft selected: one numbered email for hand-picked parts, documents and adjust-ins, nothing asked twice", () => {
+  const now = new Date(2026, 11, 15, 14, 45, 0);
+  const part = Object.assign(W.riskOf({ onHand: 198, daily: 17.6, ltWeeks: 2 }, 700), { pn: "16U00002", inHold: true, lastRef: "WIR000043929", lastDate: "2026-12-14", keys: ["WIR000043929::16U00002::HOLD"], action: "emailed" });
+  const out = Object.assign(W.riskOf({ onHand: 0, daily: 4.4, ltWeeks: 1.5 }, 600), { pn: "53U00001", inHold: true, lastRef: "WIR000043929", lastDate: "2026-12-14", keys: ["WIR000043929::53U00001::HOLD"], action: "followup" });
+  const f1 = HF({ key: "WIA1::A::ADJ", pn: "A", ref_nbr: "WIA1", type: "ADJ_IN", location: "RMSTOR-LM", qty: 9, tran_date: "2026-11-24" });
+  const f2 = HF({ key: "WIA1::B::ADJ", pn: "B", ref_nbr: "WIA1", type: "ADJ_IN", location: "RMSTOR-LM", qty: 2, tran_date: "2026-11-24" });
+  const f3 = HF({ key: "WIA2::C::ADJ", pn: "C", ref_nbr: "WIA2", type: "ADJ_IN", location: "LM0301", qty: 132, tran_date: "2026-12-08", emailed_at: "2026-12-09T12:00:00Z" });
+  const doc = W.groupDocs([f1, f2])[0];
+  const m = W.buildSelection({ parts: [out, part], docs: [{ doc, flags: doc.flags }], flags: [f1, f3] }, { now });
+  assert.equal(m.subject, "Adjustments and hold moves to look into - 12/15 2:45 PM");
+  assert.deepEqual(m.lines.map(l => [l.n, l.section, l.action, l.keys, l.ref_nbr]), [
+    [1, "parts", "followup", ["WIR000043929::53U00001::HOLD"], "WIR000043929"],
+    [2, "parts", "emailed", ["WIR000043929::16U00002::HOLD"], "WIR000043929"],
+    [3, "docs", "emailed", ["WIA1::A::ADJ", "WIA1::B::ADJ"], "WIA1"],
+    [4, "flags", "followup", ["WIA2::C::ADJ"], "WIA2"],          // f1 is already in the document: not asked twice
+  ]);
+  assert.match(m.body, /^Good afternoon,\n\nThis is an automated message\. Our system flagged the items below and needs a reason for each one\.\n\nPlease reply with the number and the reason\.\n\nParts in hold:\n\n1\. We have 0 of 53U00001 available and 600 are in hold \(moved on 12\/14 on WIR000043929\)\. Can you check them today/);
+  assert.match(m.body, /\n2\. We have 198 of 16U00002 available, about 11 days of use, and 700 are in hold \(moved on 12\/14 on WIR000043929\)\. Can you check them, move back/);
+  assert.match(m.body, /\n\nDocuments:\n\n3\. 2 parts were adjusted on 11\/24 on WIA1:\n9 of A adjusted in at RMSTOR-LM\n2 of B adjusted in at RMSTOR-LM\nCan you let me know why these were adjusted\?/);
+  assert.match(m.body, /\n\nAdjusted in:\n\n4\. 132 of C were adjusted in at LM0301 on 12\/8 on WIA2\. Can you count LM0301 and let me know why they were added\?\n\nThank you,$/);
+  assert.deepEqual(W.emailViolations(m.body), []);
+  assert.equal(W.buildSelection({ parts: [part] }, { now: new Date(2026, 11, 15, 9, 5) }).subject, "Adjustments and hold moves to look into - 12/15 9:05 AM");
+});
