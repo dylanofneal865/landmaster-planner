@@ -479,9 +479,9 @@ test("daily email: stored whole, numbered, with the flag behind each number", as
   assert.deepEqual(d.lines.map(l => [l.n, l.key, l.section]), [[1, "N2", "fresh"], [2, "N1", "fresh"], [3, "F1", "followUps"], [4, "A1", "notFixed"]]);   // B has 2 days of cover, so it leads
   assert.deepEqual(d.forOwner.map(f => f.key), ["F2", "M1"]);    // two follow-ups with no reason, and purchasing's own document
   assert.ok(!d.body.includes("CIA00000018"));
-  assert.match(d.body, /^Good (morning|afternoon),\n\nThis is an automated message\. Our system flagged the items below and needs a reason for each one\./);
-  assert.match(d.body, /\n1\. .*WIA00000012/);
-  assert.match(d.body, /\n4\. .*WIA00000015/);
+  assert.match(d.body, /^Good (morning|afternoon),\n\nThis is an automated message\. Can you please /);
+  assert.match(d.body, /\n1\. [^\n]*\n[^\n]*WIA00000012/);
+  assert.match(d.body, /\n4\. [^\n]*\n[^\n]*WIA00000015/);
   assert.ok(!d.body.includes("WIA00000017") && !d.body.includes("WIA00000016") && !d.body.includes("WIA00000014"));
   assert.deepEqual(require("../lib/inv-watch-engine.js").emailViolations(d.body), []);
   assert.equal(supa.T("inv_watch_state").get("digest").data.subject, d.subject);
@@ -544,7 +544,7 @@ test("stuck stock: a flag is opened only when the line needs it and no hold move
     ["WAS", { itemType: "base_bom", onHand: 900, daily: 10, ltWeeks: 2, cost: 1 }],
   ]);
   const stuckRows = [
-    { pn: "OUT", physical: 600, usable: 0, stuck: 600, hold_ledger: 600, last_in_date: "2026-12-14", last_in_ref: "WIR000043929", last_in_by: "JMyers" },
+    { pn: "OUT", physical: 600, usable: 0, stuck: 600, hold_ledger: 600, last_in_date: "2026-12-14", last_in_ref: "WIR000043929", last_in_by: "JMyers", last_in_from: "LM0417", last_in_to: "INVHOLD" },
     { pn: "SOON", physical: 783, usable: 523, stuck: 260, hold_ledger: 0, last_in_date: null, last_in_ref: null, last_in_by: null },
     { pn: "FINE", physical: 5100, usable: 5000, stuck: 100, hold_ledger: 100 }, { pn: "FG", physical: 3, usable: 0, stuck: 3, hold_ledger: 3 },
     { pn: "WAS", physical: 950, usable: 900, stuck: 50, hold_ledger: 50 }, { pn: "NOT-IN-PLANNER", physical: 5, usable: 0, stuck: 5, hold_ledger: 5 },
@@ -558,6 +558,9 @@ test("stuck stock: a flag is opened only when the line needs it and no hold move
   const sp = I.planStuck({ stuckRows, parts, flags, cfg, nowIso: "2026-12-15T12:00:00Z", todayIso: "2026-12-15" });
   assert.deepEqual(sp.risks.map(r => [r.pn, r.level, r.inHold, r.keys]), [["OUT", "out", true, ["WIR000043929::OUT::HOLD"]], ["SOON", "urgent", false, ["STUCK::SOON::2026-12-15::1200"]]]);
   assert.deepEqual(sp.inserts.map(f => [f.key, f.type, f.qty, f.value, f.status]), [["STUCK::SOON::2026-12-15::1200", "STUCK", 260, 780, "open"]]);
+  // Where it came from rides along, so the email can say "moved from LM0417".
+  assert.deepEqual([sp.risks[0].desc, sp.risks[0].lastFrom, sp.risks[0].lastTo], ["CLIP", "LM0417", "INVHOLD"]);
+  assert.match(require("../lib/inv-watch-engine.js").emailForRisk(sp.risks[0], { now: new Date(2026, 11, 15, 9) }).body, /\n\nOUT - CLIP\n600 in INVHOLD, moved from LM0417 on 12\/14 on WIR000043929\. 0 available, needed today\./);
   const u = Object.fromEntries(sp.updates.map(x => [x.key, x.patch]));
   assert.equal(u["STUCK::WAS::2026-12-01"].closed_how, "withdrawn", "no longer short and nobody was asked");
   assert.ok(u["STUCK::GONE::2026-12-01"].fixed_at && !u["STUCK::GONE::2026-12-01"].status, "nothing stuck any more: fixed, still needs the reason");
@@ -582,9 +585,9 @@ test("daily email: parts the line is out of lead it, then one numbered item per 
   const cfg = I.configFromEnv({}, {});
   const d = await I.buildDigestState(supa, cfg, { to: ["inventory@whisperev.com"], cc: [] }, () => {}, new Date());
   assert.deepEqual(d.lines.map(l => [l.n, l.section, l.action, l.keys]), [[1, "urgent", "emailed", ["H1"]], [2, "urgent", "emailed", [d.lines[1].keys[0]]], [3, "fresh", "emailed", ["H2", "H3"]]]);
-  assert.match(d.body, /Needed on the line now:\n\n1\. We have 0 of A available and 600 are in hold \(moved on \d+\/\d+ on WIR000000050\)\./);
-  assert.match(d.body, /\n2\. We have 10 of C available, about 2 days of use, and 80 are on hand but not in a usable location\./);
-  assert.match(d.body, /\n3\. 2 parts were moved to INVHOLD on \d+\/\d+ on WIR000000050:\n40 of B from LM0417\n7 of D from LM0417\nCan you let me know why these were moved\?/);
+  assert.match(d.body, /Needed on the line:\n\n1\. A( - [^\n]+)?\n600 in hold, moved on \d+\/\d+ on WIR000000050\. 0 available, needed today\./);
+  assert.match(d.body, /\n2\. C( - [^\n]+)?\n80 on hand but not in a usable location\. 10 available, about 2 days of use, needed this week\./);
+  assert.match(d.body, /\n3\. WIR000000050 - 2 parts moved to INVHOLD on \d+\/\d+\n40 of B( \([^)]*\))? from LM0417\n7 of D( \([^)]*\))? from LM0417\n/);
   assert.deepEqual(require("../lib/inv-watch-engine.js").emailViolations(d.body), []);
   assert.deepEqual(d.urgent.map(u => [u.pn, u.level, u.stuck]), [["A", "out", 600], ["C", "urgent", 80]]);
   assert.deepEqual([d.counts.out, d.counts.runningOut, d.counts.urgent, d.counts.fresh], [1, 1, 2, 1]);

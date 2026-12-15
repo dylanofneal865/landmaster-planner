@@ -165,3 +165,31 @@ the reasons the same way it does for the daily email.
 A mailto link longer than about 1,900 characters opens with the address
 and subject only and puts the body on the clipboard, because Outlook
 cuts long links off.
+
+## 12/15 (later): emails ask inventory to locate the parts; feeds shown live
+
+**Emails.** Every email now opens with one ask, by what is in it:
+"Can you please locate the parts below and let me know why they were moved?
+If they are good, move them back so they show as available." (count and why
+for adjust-ins, why for adjust-outs, both for a mix). Each item is the part
+number and description, then one line of facts:
+
+    53U00001 - CLIP, 5/8 E-CLIP STEERING SHAFT
+    600 in INVHOLD, moved from LM0417 on 12/14 on WIR000043929. 0 available, needed today.
+
+Documents list each part with its description and from-location. Subjects
+for hold-only emails start "Please locate" (single part, document, or
+"Please locate - N parts in hold - M/D h:mm PM" from Draft selected). The
+daily email's subject is unchanged. The from/to of the last move into hold
+comes from two new columns on inv_watch_stuck (last_in_from, last_in_to);
+until the view has them, the line reads "600 in hold, moved on ...".
+
+**Live from Acumatica.** The tab shows when each feed last read Acumatica
+(transactions, stock by location), refreshes itself every 2 minutes, and
+shows a red banner if a feed stops (transactions over 30 minutes, stock by
+location over 15). Sync now waits for the read to finish and reloads. The
+transaction read runs every 5 minutes (was 15).
+
+**Buy queues.** Order, Base BOM, Options and Service queues show a small
+"600 in hold" pill next to a part with stock in hold. It is a flag only:
+on hand and available are not changed. Clicking it opens the part here.
