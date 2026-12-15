@@ -205,6 +205,9 @@ function configFromEnv(e, stateCfg) {
     historyStart: s.historyStart || e.INV_WATCH_HISTORY_START || "2026-01-01",
     historyComplete: s.historyComplete != null ? !!s.historyComplete : String(e.INV_WATCH_HISTORY_COMPLETE || "") === "1",
     flagLookbackDays: Number(s.flagLookbackDays ?? e.INV_WATCH_FLAG_LOOKBACK_DAYS ?? 30),
+    // A fixed first day for the list ("nothing older ever shows"). When it
+    // is not set the window is flagLookbackDays back from the first run.
+    flagStart: /^\d{4}-\d{2}-\d{2}$/.test(String(s.flagStart || e.INV_WATCH_FLAG_START || "")) ? String(s.flagStart || e.INV_WATCH_FLAG_START) : null,
     digestMax: Number(s.digestMax ?? e.INV_WATCH_DIGEST_MAX ?? 10),
     ownUsers: Array.isArray(s.ownUsers) ? s.ownUsers : String(e.INV_WATCH_OWN_USERS ?? "doneal").split(",").map(x => x.trim()).filter(Boolean),
     // Finished units and other do-not-order items are adjusted for sales and
@@ -220,7 +223,8 @@ function configFromEnv(e, stateCfg) {
 // for flags that already exist. Never changes status / reason / emailed
 // fields of an existing flag except to auto-close one that has BOTH a
 // reason and a fix.
-function planFlags({ pn, lines, existing, cfg, flagSince, partCost, nowIso, eligible }) {
+function planFlags({ pn, lines, existing, cfg, flagSince, partCost, nowIso, eligible, part }) {
+  const material = (t) => Engine.isMaterialOrNeeded(t, cfg, part || null);
   const inserts = [], updates = [];
   const byKey = new Map((existing || []).map(f => [f.key, f]));
   const triggers = Engine.findTriggers(lines, cfg);
@@ -234,7 +238,7 @@ function planFlags({ pn, lines, existing, cfg, flagSince, partCost, nowIso, elig
     if (!old) {
       if (eligible === false) continue;
       if (String(t.tran_date) < String(flagSince)) continue;
-      if (!Engine.isMaterial(t, cfg) || inv.quiet) continue;
+      if (!material(t) || inv.quiet) continue;
     }
     const core = {
       pn, type: t.type, ref_nbr: t.ref_nbr, tran_date: t.tran_date, created_on: t.created_on, created_by: t.created_by,
@@ -251,16 +255,18 @@ function planFlags({ pn, lines, existing, cfg, flagSince, partCost, nowIso, elig
   // A flag someone has emailed or answered is never withdrawn.
   const withdrawn = new Set();
   for (const f of (existing || [])) {
+    if (f.type === "STUCK") continue;                    // owned by the stuck-stock pass
     if (f.status !== "open" || f.emailed_at || String(f.reason || "").trim()) continue;
     const now = seen.get(f.key);
-    if (now && !now.quiet && Engine.isMaterial(now, cfg) && eligible !== false) continue;
+    const tooOld = flagSince && String(f.tran_date) < String(flagSince);   // the list starts at flagSince
+    if (!tooOld && now && !now.quiet && material(now) && eligible !== false) continue;
     withdrawn.add(f.key);
     const i = updates.findIndex(u => u.key === f.key);
     if (i >= 0) updates.splice(i, 1);
     updates.push({ key: f.key, patch: { status: "closed", closed_at: nowIso, closed_by: "sync", closed_how: "withdrawn", updated_at: nowIso } });
   }
   // Fixed / activity for everything still open on this part.
-  const open = (existing || []).filter(f => f.status !== "closed" && !withdrawn.has(f.key)).map(f => Object.assign({}, f, seen.get(f.key) || {}, { status: f.status, reason: f.reason, fixed_at: f.fixed_at }))
+  const open = (existing || []).filter(f => f.type !== "STUCK" && f.status !== "closed" && !withdrawn.has(f.key)).map(f => Object.assign({}, f, seen.get(f.key) || {}, { status: f.status, reason: f.reason, fixed_at: f.fixed_at }))
     .concat(inserts.map(f => Object.assign({ reason: null, fixed_at: null }, f)));
   for (const f of open) {
     const fx = Engine.checkFixed(f, lines, cfg);
@@ -432,7 +438,7 @@ async function flagPass({ supa, pns, cfg, flagSince, deadlineAt, log }) {
     const types = (cfg.flagItemTypes || []).map(x => String(x).toLowerCase());
     const eligible = !types.length || (!!pdata && types.includes(String(pdata.itemType || "").toLowerCase()));
     if (!eligible) skipped++;
-    const plan = planFlags({ pn, lines, existing: ex.data || [], cfg, flagSince, partCost, nowIso, eligible });
+    const plan = planFlags({ pn, lines, existing: ex.data || [], cfg, flagSince, partCost, nowIso, eligible, part: pdata });
     if (plan.inserts.length) {
       const { error } = await supa.from("inv_watch_flags").upsert(plan.inserts, { onConflict: "key", ignoreDuplicates: true });
       if (error) throw new Error(`inv_watch_flags insert failed: ${error.message}`);
@@ -484,39 +490,141 @@ function easternParts(now) {
   return { iso: `${p.year}-${p.month}-${p.day}`, hour: Number(p.hour) % 24 };
 }
 
+// STUCK STOCK (pure, tested). The inventory sync already stores, per
+// part, what is physically in the warehouse and what sits in each usable
+// location (part_locations). The difference is stock that is in the
+// building but cannot be used: hold, mostly. The view inv_watch_stuck
+// lines that up with the hold ledger and the last move into hold.
+//   stuckRows -- rows of inv_watch_stuck
+//   parts     -- Map pn -> parts.data
+//   flags     -- every flag that is not closed
+// Returns the run-out risks (worst first), and the STUCK flags to open,
+// refresh or close. A part gets a STUCK flag only when the line needs it
+// and no open hold-move flag already covers it, so there is always
+// something to mark as sent and to hang the reason on.
+function planStuck({ stuckRows, parts, flags, cfg, nowIso, todayIso }) {
+  const types = (cfg.flagItemTypes || []).map(x => String(x).toLowerCase());
+  const inserts = [], updates = [], risks = [];
+  const byPn = new Map();
+  for (const f of flags || []) { if (!byPn.has(f.pn)) byPn.set(f.pn, []); byPn.get(f.pn).push(f); }
+  const touched = (f) => !!f.emailed_at || String(f.reason || "").trim() !== "";
+  const seenPn = new Set();
+  for (const row of stuckRows || []) {
+    const pn = row.pn, p = parts.get(pn);
+    seenPn.add(pn);
+    if (!p || (types.length && !types.includes(String(p.itemType || "").toLowerCase()))) continue;
+    const stuck = Number(row.stuck) || 0;
+    const r = Engine.riskOf(p, stuck, cfg);
+    const mine = byPn.get(pn) || [];
+    const hold = mine.filter(f => f.type === "HOLD_IN" && !f.fixed_at);
+    const sf = mine.find(f => f.type === "STUCK");
+    const inHold = (Number(row.hold_ledger) || 0) > 0 && (Number(row.hold_ledger) || 0) >= stuck * 0.5;
+    const value = Math.round(stuck * (Number(p.cost) || 0) * 100) / 100;
+    if (!r.level) {
+      // Not short any more. A flag nobody acted on goes away; one that was sent stays until it is explained.
+      if (sf && !touched(sf)) updates.push({ key: sf.key, patch: { status: "closed", closed_at: nowIso, closed_by: "sync", closed_how: "withdrawn", updated_at: nowIso } });
+      continue;
+    }
+    let keys = hold.map(f => f.key);
+    if (hold.length) {
+      if (sf && !touched(sf)) updates.push({ key: sf.key, patch: { status: "closed", closed_at: nowIso, closed_by: "sync", closed_how: "withdrawn", updated_at: nowIso } });
+      else if (sf) keys.push(sf.key);
+    } else if (sf) {
+      keys = [sf.key];
+      if (Number(sf.qty) !== stuck) updates.push({ key: sf.key, patch: { qty: stuck, value, updated_at: nowIso } });
+    } else {
+      const key = `STUCK::${pn}::${todayIso}`;
+      keys = [key];
+      inserts.push({
+        key, pn, type: "STUCK", status: "open", ref_nbr: row.last_in_ref || "", tran_date: row.last_in_date || todayIso, created_by: row.last_in_by || "",
+        qty: stuck, value, location: inHold ? "hold" : "", from_location: "", to_location: "", verdict: null, confidence: null,
+        ask: "", split: {}, evidence: { stuck: { physical: Number(row.physical) || 0, usable: Number(row.usable) || 0, hold_ledger: Number(row.hold_ledger) || 0 } }, updated_at: nowIso,
+      });
+    }
+    risks.push(Object.assign({}, r, { pn, desc: p.desc || "", inHold, lastRef: row.last_in_ref || "", lastDate: row.last_in_date || "", createdBy: row.last_in_by || "", keys }));
+  }
+  // Stock that is no longer stuck at all: the fix is in.
+  for (const f of flags || []) {
+    if (f.type !== "STUCK" || seenPn.has(f.pn)) continue;
+    if (!touched(f)) updates.push({ key: f.key, patch: { status: "closed", closed_at: nowIso, closed_by: "sync", closed_how: "withdrawn", updated_at: nowIso } });
+    else if (String(f.reason || "").trim()) updates.push({ key: f.key, patch: { fixed_at: f.fixed_at || nowIso, fixed_how: "no longer stuck", status: "closed", closed_at: nowIso, closed_by: "sync", closed_how: "fixed", updated_at: nowIso } });
+    else if (!f.fixed_at) updates.push({ key: f.key, patch: { fixed_at: nowIso, fixed_how: "no longer stuck", updated_at: nowIso } });
+  }
+  risks.sort((a, b) => (a.rank - b.rank) || (a.cover - b.cover) || (b.daily - a.daily));
+  return { risks, inserts, updates };
+}
+
+async function readAll(supa, table, cols, orderCol) {
+  const out = [];
+  for (let from = 0; from < 50000; from += 1000) {
+    const { data, error } = await supa.from(table).select(cols).order(orderCol, { ascending: true }).range(from, from + 999);
+    if (error) throw new Error(`${table} read failed: ${error.message}`);
+    out.push(...(data || []));
+    if (!data || data.length < 1000) break;
+  }
+  return out;
+}
+
 // DAILY EMAIL. Rebuilt on every run and stored whole in inv_watch_state
 // 'digest', so whatever sends it (the scheduled task, or a mailbox added
-// later) copies tested wording instead of composing its own.
+// later) copies tested wording instead of composing its own. The stuck-
+// stock pass runs first, because parts the line is out of lead the email.
 async function buildDigestState(supa, cfg, contacts, log, now) {
-  const all = [];
+  const nowIso = (now || new Date()).toISOString();
+  const et = easternParts(now || new Date());
+  let all = [];
   for (let from = 0; from < 20000; from += 1000) {
     const { data, error } = await supa.from("inv_watch_flags").select("*").neq("status", "closed").order("key", { ascending: true }).range(from, from + 999);
     if (error) throw new Error(`inv_watch_flags read failed: ${error.message}`);
     all.push(...(data || []));
     if (!data || data.length < 1000) break;
   }
-  const pns = [...new Set(all.map(f => f.pn))];
+  // Stuck stock. If the view is not there yet the email still goes out
+  // without the "needed on the line" section.
+  let stuckRows = [], stuckErr = null;
+  try { stuckRows = await readAll(supa, "inv_watch_stuck", "*", "pn"); } catch (err) { stuckErr = (err && err.message) || String(err); log(`stuck stock not read: ${stuckErr}`); }
+  const pns = [...new Set(all.map(f => f.pn).concat(stuckRows.map(r => r.pn)))];
+  const parts = new Map();
   const coverByPn = {};
   for (let i = 0; i < pns.length; i += 200) {
     const { data, error } = await supa.from("parts").select("pn, data").in("pn", pns.slice(i, i + 200));
     if (error) throw new Error(`parts read failed: ${error.message}`);
     for (const r of data || []) {
+      parts.set(r.pn, r.data || {});
       const onHand = Number(r.data && r.data.onHand), daily = Number(r.data && r.data.daily);
       if (Number.isFinite(onHand) && Number.isFinite(daily) && daily > 0) coverByPn[r.pn] = onHand / daily;
     }
   }
-  const et = easternParts(now || new Date());
-  const pick = Engine.pickDigest(all, { cfg, todayIso: et.iso, coverByPn, max: cfg.digestMax || 10 });
-  // The email is read in Eastern time: greeting and "today" follow that clock.
+  const sp = planStuck({ stuckRows, parts, flags: all, cfg, nowIso, todayIso: et.iso });
+  if (sp.inserts.length) {
+    const { error } = await supa.from("inv_watch_flags").upsert(sp.inserts, { onConflict: "key", ignoreDuplicates: true });
+    if (error) throw new Error(`stuck flags insert failed: ${error.message}`);
+    all = all.concat(sp.inserts);
+  }
+  for (const u of sp.updates) {
+    const { error } = await supa.from("inv_watch_flags").update(u.patch).eq("key", u.key).neq("status", "closed");
+    if (error) throw new Error(`stuck flags update failed: ${error.message}`);
+    const f = all.find(x => x.key === u.key);
+    if (f) Object.assign(f, u.patch);
+  }
+  all = all.filter(f => f.status !== "closed");
+
+  const pick = Engine.pickDigest(all, { cfg, todayIso: et.iso, coverByPn, max: cfg.digestMax || 10, risks: sp.risks });
+  // The email is read in Eastern time: the greeting follows that clock.
   const [y, m, d] = et.iso.split("-").map(Number);
   const asEastern = new Date(y, m - 1, d, et.hour, 0, 0);
   const mail = Engine.buildDigest(pick, { now: asEastern });
+  const lvl = (l) => sp.risks.filter(r => r.level === l).length;
   const digest = {
-    date: et.iso, builtAt: (now || new Date()).toISOString(),
+    date: et.iso, builtAt: nowIso,
     to: (contacts && contacts.to) || [], cc: (contacts && contacts.cc) || [],
     subject: mail.subject, body: mail.body, lines: mail.lines, count: mail.count,
-    counts: { fresh: pick.fresh.length, followUps: pick.followUps.length, notFixed: pick.notFixed.length, forOwner: pick.forOwner.length, open: all.length },
-    forOwner: pick.forOwner.slice(0, 25).map(f => ({ key: f.key, pn: f.pn, ref_nbr: f.ref_nbr, qty: f.qty, verdict: f.verdict, followup_count: f.followup_count, emailed_at: f.emailed_at })),
+    counts: { urgent: pick.urgent.length, fresh: pick.fresh.length, followUps: pick.followUps.length, notFixed: pick.notFixed.length, forOwner: pick.forOwner.length, open: all.length,
+      out: lvl("out"), runningOut: lvl("urgent"), short: lvl("short"), stuckError: stuckErr },
+    // Parts the line is out of, or about to be, with stock stuck. The task
+    // that sends the email tells purchasing about each new one the same day.
+    urgent: sp.risks.filter(r => r.level === "out" || r.level === "urgent").slice(0, 40).map(r => ({ pn: r.pn, desc: r.desc, level: r.level, avail: r.avail, daily: r.daily, cover: r.cover, stuck: r.stuck, coverIfReleased: r.coverIfReleased, inHold: r.inHold, lastRef: r.lastRef, lastDate: r.lastDate, createdBy: r.createdBy, keys: r.keys })),
+    forOwner: pick.forOwner.slice(0, 25).map(f => ({ key: f.key, pn: f.pn, ref_nbr: f.ref_nbr, qty: f.qty, verdict: f.verdict, type: f.type, created_by: f.created_by, followup_count: f.followup_count, emailed_at: f.emailed_at })),
   };
   const { error } = await supa.from("inv_watch_state").upsert({ key: "digest", data: digest, updated_at: digest.builtAt });
   if (error) throw new Error(`digest write failed: ${error.message}`);
@@ -568,7 +676,12 @@ async function runLeased({ o, e, log, supa, t0, bail, state, sync }) {
   const holdSet = new Set(cfg.holdLocations.map(s => s.toUpperCase()));
   const todayIso = new Date().toISOString().slice(0, 10);
   const tomorrow = addDaysIso(todayIso, 1);
-  if (!sync.flagSince) sync.flagSince = addDaysIso(todayIso, -cfg.flagLookbackDays);
+  // The list starts on a fixed day. Moving that day re-looks at every
+  // candidate part once, the same way the end of the first load does.
+  const wantSince = cfg.flagStart || sync.flagSince || addDaysIso(todayIso, -cfg.flagLookbackDays);
+  const windowMoved = !!sync.flagSince && sync.flagSince !== wantSince;
+  sync.flagSince = wantSince;
+  if (windowMoved) log(`list start moved to ${wantSince}: every candidate part will be looked at again`);
   if (!sync.fieldMap) {
     let d;
     try { d = await discoverMap(e, o.fetchImpl, o.requestTimeoutMs); } catch (err) { return bail("discover", (err && err.message) || String(err)); }
@@ -642,12 +755,14 @@ async function runLeased({ o, e, log, supa, t0, bail, state, sync }) {
     // A rescan (asked for through inv-watch-write op "rescan", e.g. after
     // changing thresholds or hold locations) re-queues every candidate
     // part in the flag window, exactly like the end of the first load.
-    const rescan = !!(state.config && state.config.rescanRequested);
+    if (windowMoved) sync.rescanPending = true;          // survives a run that dies before the flag pass
+    const rescan = !!(state.config && state.config.rescanRequested) || !!sync.rescanPending;
     const fresh = (backfillJustFinished || rescan) ? new Set([...(await candidatePnsSince(supa, sync.flagSince, cfg.holdLocations)), ...touched]) : touched;
     if (rescan) {
       const { error: rErr } = await supa.from("inv_watch_state").upsert({ key: "config", data: Object.assign({}, state.config, { rescanRequested: false }), updated_at: new Date().toISOString() });
       if (rErr) log(`could not clear the rescan request: ${rErr.message}`);
     }
+    sync.rescanPending = false;                          // its parts are on the queue below
     const queue = [...new Set([...(Array.isArray(sync.pendingPns) ? sync.pendingPns : []), ...fresh])];
     const { data: openRows, error: openErr } = await supa.from("inv_watch_flags").select("pn").neq("status", "closed");
     if (openErr) throw new Error(`inv_watch_flags read failed: ${openErr.message}`);
@@ -751,4 +866,4 @@ exports.handler = _guard(HB, async (event) => {
 exports._runInvWatchSync = runInvWatchSync;
 exports._clientFromEnv = clientFromEnv;
 exports._probe = probe;
-exports._internals = { processInbox, buildDigestState, easternParts, discoverMap, parseEntry, splitEntries, detectFieldMap, normalizeRow, windowFilter, planFlags, configFromEnv, pullWindow, probe, nextMonthIso, addDaysIso, FIELD_CANDIDATES, REQUIRED };
+exports._internals = { processInbox, buildDigestState, planStuck, easternParts, discoverMap, parseEntry, splitEntries, detectFieldMap, normalizeRow, windowFilter, planFlags, configFromEnv, pullWindow, probe, nextMonthIso, addDaysIso, FIELD_CANDIDATES, REQUIRED };
