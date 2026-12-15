@@ -411,7 +411,7 @@ test("every email opens by saying it is automated, and still passes the wording 
   assert.match(d.body, /\n\nNeeded on the line:\n\n1\. 53U00001\n600 in hold, moved on 12\/14 on WIR000043929\. 0 available, needed today\./);   // dated, never "today": it may be sent a day late
   assert.ok(!/\btoday on\b/.test(d.body));
   assert.match(d.body, /\n\nMoved to hold:\n\n2\. WIR000040984 - 2 parts moved to INVHOLD on 12\/1\n172 of 18175 from LM0404\n172 of 18328 from LM0404\n/);
-  assert.match(d.body, /\n\n3\. WIR000040984 - 2 parts moved to INVHOLD on 12\/1\n172 of 18175 from LM0404\n172 of 18328 from LM0404\nCan you let me know why this is still showing\?\n\nPlease reply with the number and the reason\.\n\nThank you,$/);
+  assert.match(d.body, /\n\n3\. WIR000040984 - 2 parts moved to INVHOLD on 12\/1\n172 of 18175 from LM0404\n172 of 18328 from LM0404\nCan you let me know why this is still showing\?\n\nThank you,$/);
 });
 
 test("picking the daily email: the line's needs first and every day, then documents, follow-ups after 3 workdays, weekly re-ask, two strikes go to purchasing", () => {
@@ -464,10 +464,11 @@ test("draft selected: one numbered email for hand-picked parts, documents and ad
   ]);
   assert.match(m.body, /^Good afternoon,\n\nThis is an automated message\. Can you please look into the items below and let me know why each one was moved or adjusted\? Locate anything in hold, and if it is located, move it back so it shows as available\. Count anything adjusted in\.\n\nParts in hold:\n\n1\. 53U00001\n600 in hold, moved on 12\/14 on WIR000043929\. 0 available, needed today\./);
   assert.match(m.body, /\n2\. 16U00002\n700 in hold, moved on 12\/14 on WIR000043929\. 198 available, about 11 days of use\./);
-  assert.match(m.body, /\n\nAdjusted:\n\n3\. WIA1 - 2 parts adjusted in on 11\/24\n9 of A at RMSTOR-LM\n2 of B at RMSTOR-LM\n\n4\. C\n132 adjusted in at LM0301 on 12\/8 on WIA2\.\n\nPlease reply with the number and the reason\.\n\nThank you,$/);
+  assert.match(m.body, /\n\nAdjusted:\n\n3\. WIA1 - 2 parts adjusted in on 11\/24\n9 of A at RMSTOR-LM\n2 of B at RMSTOR-LM\n\n4\. C\n132 adjusted in at LM0301 on 12\/8 on WIA2\.\n\nThank you,$/);
   assert.equal((m.body.match(/Adjusted:/g) || []).length, 1);
+  assert.ok(!/Please reply/.test(m.body), "inventory is not told how to reply");
   assert.deepEqual(W.emailViolations(m.body), []);
-  // Only parts to locate: the subject says so. One part: no numbers, no "reply with the number".
+  // Only parts to locate: the subject says so. One part: no numbers.
   const one = W.buildSelection({ parts: [part] }, { now: new Date(2026, 11, 15, 9, 5) });
   assert.equal(one.subject, "Please locate - 1 part in hold - 12/15 9:05 AM");
   assert.match(one.body, /^Good morning,\n\nThis is an automated message\. Can you please locate the part below and let me know why it was moved\? If it is located, move it back so it shows as available\.\n\n16U00002\n700 in hold, moved on 12\/14 on WIR000043929\. 198 available, about 11 days of use\.\n\nThank you,$/);
