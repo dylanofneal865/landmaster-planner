@@ -170,7 +170,7 @@ cuts long links off.
 
 **Emails.** Every email now opens with one ask, by what is in it:
 "Can you please locate the parts below and let me know why they were moved?
-If they are good, move them back so they show as available." (count and why
+If they are located, move them back so they show as available." (count and why
 for adjust-ins, why for adjust-outs, both for a mix). Each item is the part
 number and description, then one line of facts:
 

@@ -102,7 +102,7 @@ test("stock moved to hold a few days after its receipt, with no adjustments, rea
   assert.ok(h.evidence.whereToLook.includes("RECEIVING"));
   const e = W.emailFor(h, { now: NOW });
   // The email states what moved and asks why. The verdict stays behind the scenes.
-  assert.match(e.body, /^Good afternoon,\n\nThis is an automated message\. Can you please locate the part below and let me know why it was moved\? If it is good, move it back so it shows as available\.\n\n18175\n172 moved (from \S+ )?to INVHOLD on 11\/17 on WIR000040984\.\n\nThank you,$/);
+  assert.match(e.body, /^Good afternoon,\n\nThis is an automated message\. Can you please locate the part below and let me know why it was moved\? If it is located, move it back so it shows as available\.\n\n18175\n172 moved (from \S+ )?to INVHOLD on 11\/17 on WIR000040984\.\n\nThank you,$/);
   assert.equal(e.subject, "Please locate 18175 - 172 moved to INVHOLD");
   assert.ok(!/came in on|here somewhere/.test(e.body));
 });
@@ -371,7 +371,7 @@ test("documents: one row per transfer, hold moves and adjustments kept apart", (
   assert.deepEqual(docs.map(d => [d.ref_nbr, d.kind, d.parts, d.pieces, d.value, d.open, d.notEmailed]), [["WIR1", "hold", 2, 15, 150, 2, 1], ["WIA1", "adjustment", 2, 5, 50, 1, 1]]);
   const e = W.emailForDoc(docs[0], { now: new Date(2026, 11, 14, 8, 0, 0) });
   assert.equal(e.subject, "Please locate - WIR1 - 2 parts moved to INVHOLD");
-  assert.match(e.body, /Can you please locate the parts below and let me know why they were moved\? If they are good, move them back so they show as available\.\n\nWIR1 - 2 parts moved to INVHOLD on 12\/1\n10 of A from LM0404\n5 of B from LM0404\n\nThank you,$/);
+  assert.match(e.body, /Can you please locate the parts below and let me know why they were moved\? If they are located, move them back so they show as available\.\n\nWIR1 - 2 parts moved to INVHOLD on 12\/1\n10 of A from LM0404\n5 of B from LM0404\n\nThank you,$/);
   assert.deepEqual(W.emailViolations(e.body), []);
   const many = W.groupDocs(Array.from({ length: 20 }, (_, i) => HF({ key: "k" + i, pn: "P" + i, ref_nbr: "WIR9" })))[0];
   assert.match(W.docText(many, many.flags, new Date(0), 12), /\n172 of P11 from LM0404\nand 8 more parts on the same document$/);
@@ -391,7 +391,7 @@ test("every email opens by saying it is automated, and still passes the wording 
   }
   const re = W.emailForRisk(Object.assign({}, risk, { desc: "CLIP, 5/8 E-CLIP STEERING SHAFT", lastFrom: "LM0417", lastTo: "INVHOLD" }), { now });
   assert.equal(re.subject, "Please locate 53U00001 - 600 in hold, 0 available");
-  assert.match(re.body, /Can you please locate the part below and let me know why it was moved\? If it is good, move it back so it shows as available\.\n\n53U00001 - CLIP, 5\/8 E-CLIP STEERING SHAFT\n600 in INVHOLD, moved from LM0417 today on WIR000043929\. 0 available, needed today\.\n\nThank you,$/);
+  assert.match(re.body, /Can you please locate the part below and let me know why it was moved\? If it is located, move it back so it shows as available\.\n\n53U00001 - CLIP, 5\/8 E-CLIP STEERING SHAFT\n600 in INVHOLD, moved from LM0417 today on WIR000043929\. 0 available, needed today\.\n\nThank you,$/);
   // Without the from-location the line still reads.
   assert.match(W.emailForRisk(risk, { now }).body, /\n\n53U00001\n600 in hold, moved today on WIR000043929\. 0 available, needed today\./);
   assert.match(W.emailForRisk(loose, { now }).body, /\n\n19719\n8 on hand but not in a usable location\. 2 available, about 2 days of use, needed this week\./);
@@ -462,7 +462,7 @@ test("draft selected: one numbered email for hand-picked parts, documents and ad
     [3, "docs", "emailed", ["WIA1::A::ADJ", "WIA1::B::ADJ"], "WIA1"],
     [4, "flags", "followup", ["WIA2::C::ADJ"], "WIA2"],          // f1 is already in the document: not asked twice
   ]);
-  assert.match(m.body, /^Good afternoon,\n\nThis is an automated message\. Can you please look into the items below and let me know why each one was moved or adjusted\? Locate anything in hold and count anything adjusted in\.\n\nParts in hold:\n\n1\. 53U00001\n600 in hold, moved on 12\/14 on WIR000043929\. 0 available, needed today\./);
+  assert.match(m.body, /^Good afternoon,\n\nThis is an automated message\. Can you please look into the items below and let me know why each one was moved or adjusted\? Locate anything in hold, and if it is located, move it back so it shows as available\. Count anything adjusted in\.\n\nParts in hold:\n\n1\. 53U00001\n600 in hold, moved on 12\/14 on WIR000043929\. 0 available, needed today\./);
   assert.match(m.body, /\n2\. 16U00002\n700 in hold, moved on 12\/14 on WIR000043929\. 198 available, about 11 days of use\./);
   assert.match(m.body, /\n\nAdjusted:\n\n3\. WIA1 - 2 parts adjusted in on 11\/24\n9 of A at RMSTOR-LM\n2 of B at RMSTOR-LM\n\n4\. C\n132 adjusted in at LM0301 on 12\/8 on WIA2\.\n\nPlease reply with the number and the reason\.\n\nThank you,$/);
   assert.equal((m.body.match(/Adjusted:/g) || []).length, 1);
@@ -470,6 +470,6 @@ test("draft selected: one numbered email for hand-picked parts, documents and ad
   // Only parts to locate: the subject says so. One part: no numbers, no "reply with the number".
   const one = W.buildSelection({ parts: [part] }, { now: new Date(2026, 11, 15, 9, 5) });
   assert.equal(one.subject, "Please locate - 1 part in hold - 12/15 9:05 AM");
-  assert.match(one.body, /^Good morning,\n\nThis is an automated message\. Can you please locate the part below and let me know why it was moved\? If it is good, move it back so it shows as available\.\n\n16U00002\n700 in hold, moved on 12\/14 on WIR000043929\. 198 available, about 11 days of use\.\n\nThank you,$/);
+  assert.match(one.body, /^Good morning,\n\nThis is an automated message\. Can you please locate the part below and let me know why it was moved\? If it is located, move it back so it shows as available\.\n\n16U00002\n700 in hold, moved on 12\/14 on WIR000043929\. 198 available, about 11 days of use\.\n\nThank you,$/);
   assert.equal(W.buildSelection({ parts: [part, out] }, { now }).subject, "Please locate - 2 parts in hold - 12/15 2:45 PM");
 });
