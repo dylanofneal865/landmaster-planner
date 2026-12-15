@@ -53,14 +53,19 @@ function _iwMd(iso) { const m = String(iso || "").match(/^(\d{4})-(\d{2})-(\d{2}
 function _iwContacts() {
   const local = (typeof DB !== "undefined" && DB && DB.settings && DB.settings.invWatch) || {};
   const shared = (IW_STATE.config && IW_STATE.config.contacts) || {};
-  const s = ((local.to && local.to.length) || (local.cc && local.cc.length)) ? local : shared;
-  const list = (v) => (Array.isArray(v) ? v : String(v || "").split(/[;,]/)).map(x => String(x || "").trim()).filter(Boolean);
-  return { to: list(s.to), cc: list(s.cc) };
+  // Only real addresses count. A half-typed "inv" saved in this browser
+  // must not replace the address the daily email uses.
+  const list = (v) => (Array.isArray(v) ? v : String(v || "").split(/[;,]/)).map(x => String(x || "").trim()).filter(x => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(x));
+  const lt = list(local.to), lc = list(local.cc);
+  return { to: lt.length ? lt : list(shared.to), cc: (lt.length || lc.length) ? lc : list(shared.cc) };
 }
 function _iwSetContacts(field, value) {
   if (!DB.settings || typeof DB.settings !== "object") DB.settings = {};
-  const cur = Object.assign({}, _iwContacts(), DB.settings.invWatch || {});
-  cur[field] = String(value || "").split(/[;,]/).map(s => s.trim()).filter(Boolean);
+  const cur = _iwContacts();
+  const typed = String(value || "").split(/[;,]/).map(s => s.trim()).filter(Boolean);
+  const good = typed.filter(x => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(x));
+  if (good.length !== typed.length) { showToast(`Not saved: "${typed.filter(x => !good.includes(x)).join(", ")}" is not an email address.`, "warn", "Send to"); refresh(); return; }
+  cur[field] = good;
   DB.settings.invWatch = cur;
   if (typeof saveDB === "function") { try { saveDB(); } catch (_) {} }
   if (typeof _pushSettings === "function") { try { _pushSettings(); } catch (_) {} }
