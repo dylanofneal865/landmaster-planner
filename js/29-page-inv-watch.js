@@ -232,11 +232,14 @@ function _iwBuild() {
     const r = InvWatch.riskOf(p, stuck, cfg);
     if (!r.level) continue;
     const mine = (byPn.get(row.pn) || []).filter(f => (f.type === "HOLD_IN" && !f.fixed_at) || f.type === "STUCK");
+    // No cost on the part in the planner: use the unit value Acumatica put on the hold move.
+    const priced = mine.find(f => Number(f.qty) > 0 && Number(f.value) > 0);
+    const unit = Number(p.cost) || (priced ? Number(priced.value) / Number(priced.qty) : 0);
     const inHold = (Number(row.hold_ledger) || 0) > 0 && (Number(row.hold_ledger) || 0) >= stuck * 0.5;
     risks.push(Object.assign({}, r, {
       pn: row.pn, desc: p.desc || "", supplier: p.supplier || "", inHold, physical: Number(row.physical) || 0, usable: Number(row.usable) || 0, holdLedger: Number(row.hold_ledger) || 0,
       lastRef: row.last_in_ref || "", lastDate: row.last_in_date || "", createdBy: row.last_in_by || "",
-      value: stuck * (Number(p.cost) || 0), flags: mine, keys: mine.map(f => f.key),
+      value: stuck * unit, flags: mine, keys: mine.map(f => f.key),
       nextPo: _iwNextPo(row.pn, poIdx, today), standing: _iwStanding(mine, today, cfg),
     }));
   }
