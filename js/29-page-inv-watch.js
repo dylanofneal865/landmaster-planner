@@ -22,7 +22,8 @@
 
    ISOLATION CONTRACT
      * READS inv_watch_flags, inv_watch_stuck (view), inv_transactions,
-       inv_watch_state, sync_heartbeats (own row), DB.parts,
+       inv_watch_state, sync_heartbeats (its own row and acumatica-sync's,
+       to show how fresh both Acumatica feeds are), DB.parts,
        DB.partLocations and open PO lines (_buildOpenPOLineIndex,
        read-only) for the "next PO" column.
      * WRITES only through /.netlify/functions/inv-watch-write, plus the
@@ -33,7 +34,7 @@
    ===================================================== */
 
 const IW_STATE = {
-  flags: null, stuck: [], stuckError: null, digest: null, _sentinels: 0, _stuckRetry: 0,
+  flags: null, stuck: [], stuckError: null, digest: null, hbLoc: null, syncing: 0, _sentinels: 0, _stuckRetry: 0,
   loading: false, error: null, setupMissing: false,
   view: "risk",              // risk | docs | adjin | closed
   filter: "open",            // documents: open | notsent | followup | answered | all
@@ -47,7 +48,9 @@ const IW_STATE = {
 };
 const IW_WRITE_URL = "/.netlify/functions/inv-watch-write";
 const IW_PROBE_URL = "/.netlify/functions/inv-watch-probe";
-const IW_REFRESH_MS = 5 * 60000;
+const IW_REFRESH_MS = 2 * 60000;      // this page re-reads its data every 2 minutes while it is showing
+const IW_STALE_TX_MIN = 20;           // Acumatica transactions: read every 5 minutes
+const IW_STALE_LOC_MIN = 10;          // stock by location: read every 2 minutes
 
 function _iwTodayIso() { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; }
 function _iwBy() { return (typeof _ccName === "function" && _ccName()) || "planner"; }
@@ -78,6 +81,66 @@ function _iwSetContacts(field, value) {
     .catch(err => showToast(`Saved here, but the daily email did not get it: ${err.message}`, "warn"));
 }
 
+/* ---------------- "in hold" pills on the order queues ---------------- */
+// Read-only and app-wide. A part with pieces on hand in no usable
+// location (hold, mostly) gets a small pill next to its part number on
+// the order queues: "700 in hold". Nothing is added to available or to
+// the order math; the pill only says how many and links here.
+const IW_HOLD = { map: new Map(), at: 0, sentinels: 0, loading: false };
+const IW_HOLD_REFRESH_MS = 2 * 60000;
+function _iwHoldInfo(row) {
+  const q = Number(row && row.stuck) || 0;
+  const ledger = Number(row && row.hold_ledger) || 0;
+  return { q, inHold: ledger > 0 && ledger >= q * 0.5 };
+}
+function _iwHoldInner(pn) {
+  const row = IW_HOLD.map.get(pn);
+  const t = _iwHoldInfo(row);
+  if (!(t.q > 0)) return "";
+  const since = row.last_in_ref ? ` since ${_iwMd(row.last_in_date)} on ${row.last_in_ref}${row.last_in_by ? " by " + row.last_in_by : ""}` : "";
+  const title = `${fmtNum(t.q)} on hand ${t.inHold ? "in hold" : "in no usable location"}${since}. Not counted as available. Click to open it on Adjustments & Holds.`;
+  return ` <span class="pill warn iw-hold-pill" style="font-size:9px;padding:1px 5px;margin-left:4px;text-transform:none;letter-spacing:0;cursor:pointer" title="${esc(title)}" onclick="event.stopPropagation(); _iwGoToPart('${esc(pn)}')">${esc(fmtNum(t.q))} ${t.inHold ? "in hold" : "not usable"}</span>`;
+}
+function _iwHoldPill(pn) { return `<span data-iw-hold="${esc(pn)}">${_iwHoldInner(pn)}</span>`; }
+function _iwPaintHoldPills() {
+  if (typeof document === "undefined") return;
+  document.querySelectorAll("[data-iw-hold]").forEach(el => { const h = _iwHoldInner(el.getAttribute("data-iw-hold")); if (el.innerHTML !== h) el.innerHTML = h; });
+}
+// Same rule as the sync: a read taken while the inventory sync is
+// rewriting the location table is ignored, and the last good one kept.
+function _iwAcceptHold(rows, baseline) {
+  const n = rows && rows.length ? Number(rows[0].sentinels) : 0;
+  const base = Number(baseline) || IW_HOLD.sentinels || 0;
+  if (!rows || (!rows.length && base > 0)) return false;
+  if (Number.isFinite(n) && base > 0 && n < base * 0.98) return false;
+  IW_HOLD.map = new Map(rows.map(r => [r.pn, r]));
+  IW_HOLD.at = Date.now();
+  if (Number.isFinite(n) && n > 0) IW_HOLD.sentinels = n;
+  _iwPaintHoldPills();
+  return true;
+}
+async function _iwLoadHold() {
+  if (IW_HOLD.loading || typeof _supa === "undefined" || !_supa) return;
+  IW_HOLD.loading = true;
+  try {
+    let base = IW_HOLD.sentinels;
+    if (!base) {
+      const { data } = await _supa.from("inv_watch_state").select("s:data->counts->sentinels").eq("key", "digest").maybeSingle();
+      base = Number(data && data.s) || 0;
+    }
+    const { data, error } = await _supa.from("inv_watch_stuck").select("pn, stuck, hold_ledger, last_in_date, last_in_ref, last_in_by, sentinels").limit(5000);
+    if (!error) _iwAcceptHold(data || [], base);
+  } catch (_) {}
+  IW_HOLD.loading = false;
+}
+function _iwGoToPart(pn) {
+  IW_STATE.view = "risk"; IW_STATE.scope = "all"; IW_STATE.search = "";
+  navigate("inv-watch");
+  let tries = 0;
+  const open = () => { if (IW_STATE.flags !== null && !IW_STATE.loading) _iwOpenPart(pn); else if (++tries < 40) setTimeout(open, 250); };
+  setTimeout(open, 50);
+}
+
 /* ---------------- data ---------------- */
 
 async function _iwLoad() {
@@ -89,7 +152,7 @@ async function _iwLoad() {
     const [open, closed, hb, st, stuck, sy] = await Promise.all([
       _supa.from("inv_watch_flags").select("*").neq("status", "closed").order("tran_date", { ascending: false }).limit(3000),
       _supa.from("inv_watch_flags").select("*").eq("status", "closed").neq("closed_how", "withdrawn").gte("closed_at", since).order("closed_at", { ascending: false }).limit(500),
-      _supa.from("sync_heartbeats").select("name, last_ok, note").eq("name", "inv-watch-sync").maybeSingle(),
+      _supa.from("sync_heartbeats").select("name, last_ok, note").in("name", ["inv-watch-sync", "acumatica-sync"]),
       _supa.from("inv_watch_state").select("key, data").in("key", ["config", "digest"]),
       _supa.from("inv_watch_stuck").select("*").limit(3000),
       // Only the four fields this page shows: the sync row also carries the sync's own working lists.
@@ -103,7 +166,9 @@ async function _iwLoad() {
     }
     IW_STATE.setupMissing = false;
     IW_STATE.flags = (open.data || []).concat(closed.data || []);
-    IW_STATE.heartbeat = hb.data || null;
+    const hbs = hb.data || [];
+    IW_STATE.heartbeat = hbs.find(h => h.name === "inv-watch-sync") || null;
+    IW_STATE.hbLoc = hbs.find(h => h.name === "acumatica-sync") || null;
     for (const r of st.data || []) {
       if (r.key === "config") IW_STATE.config = r.data;
       if (r.key === "digest") IW_STATE.digest = r.data;
@@ -118,7 +183,7 @@ async function _iwLoad() {
       const base = Number(IW_STATE.digest && IW_STATE.digest.counts && IW_STATE.digest.counts.sentinels) || IW_STATE._sentinels || 0;
       const n = rows.length ? Number(rows[0].sentinels) : 0;
       const settled = !Number.isFinite(n) || base === 0 || n >= base * 0.98;
-      if (settled) { IW_STATE.stuck = rows; if (Number.isFinite(n) && n > 0) IW_STATE._sentinels = n; IW_STATE._stuckRetry = 0; }
+      if (settled) { IW_STATE.stuck = rows; if (Number.isFinite(n) && n > 0) IW_STATE._sentinels = n; IW_STATE._stuckRetry = 0; _iwAcceptHold(rows); }
       else if ((IW_STATE._stuckRetry = (IW_STATE._stuckRetry || 0) + 1) <= 6) setTimeout(() => { if (CURRENT_ROUTE === "inv-watch") _iwLoad().then(() => { if (CURRENT_ROUTE === "inv-watch") refresh(); }); }, 5000);
     }
     const sd = (sy && sy.data && (sy.data.data || sy.data)) || {};
@@ -234,7 +299,8 @@ function _iwBuild() {
   const today = _iwTodayIso(), cfg = _iwCfg(), parts = _iwPartMap(), types = _iwItemTypes();
   const flags = IW_STATE.flags || [];
   const poIdx = _iwPoIndex();
-  const open = flags.filter(f => f.status !== "closed");
+  // Each open flag carries the part description, so emails can name the part.
+  const open = flags.filter(f => f.status !== "closed").map(f => { if (f.desc == null) { const p = parts.get(f.pn); f.desc = (p && p.desc) || ""; } return f; });
   const byPn = new Map();
   for (const f of open) { if (!byPn.has(f.pn)) byPn.set(f.pn, []); byPn.get(f.pn).push(f); }
   const cover = (pn) => { const p = parts.get(pn); const d = p ? Number(p.daily) : 0; return (p && d > 0) ? Math.max(0, Number(p.onHand) || 0) / d : null; };
@@ -258,7 +324,7 @@ function _iwBuild() {
     const inHold = (Number(row.hold_ledger) || 0) > 0 && (Number(row.hold_ledger) || 0) >= stuck * 0.5;
     risks.push(Object.assign({}, r, {
       pn: row.pn, desc: p.desc || "", supplier: p.supplier || "", inHold, graded, pct: Number(row.physical) > 0 ? stuck / Number(row.physical) : null, physical: Number(row.physical) || 0, usable: Number(row.usable) || 0, holdLedger: Number(row.hold_ledger) || 0,
-      lastRef: row.last_in_ref || "", lastDate: row.last_in_date || "", createdBy: row.last_in_by || "",
+      lastRef: row.last_in_ref || "", lastDate: row.last_in_date || "", createdBy: row.last_in_by || "", lastFrom: row.last_in_from || "", lastTo: row.last_in_to || "",
       value: stuck * unit, flags: mine, keys: mine.map(f => f.key),
       nextPo: _iwNextPo(row.pn, poIdx, today), standing: _iwStanding(mine, today, cfg),
     }));
@@ -501,9 +567,36 @@ async function _iwReopen(key) {
   try { await _iwPost([{ op: "reopen", key, by: _iwBy() }]); closeDrawer(); await _iwAfterWrite("Reopened"); }
   catch (err) { showToast(err.message, "warn"); }
 }
+// Starts a read of Acumatica now, waits for it to finish (up to 6
+// minutes) and reloads the page with what it found.
 async function _iwRunNow() {
-  try { await _iwPost([{ op: "runNow", by: _iwBy() }]); showToast("Sync started. Reload in a minute.", "ok", "Adjustments & Holds", 8000); }
-  catch (err) { showToast(err.message, "warn", "Sync not started"); }
+  if (IW_STATE.syncing) { showToast("Already reading Acumatica. This page updates when it finishes.", "ok", "Sync now"); return; }
+  const before = IW_STATE.heartbeat && IW_STATE.heartbeat.last_ok;
+  try { await _iwPost([{ op: "runNow", by: _iwBy() }]); }
+  catch (err) { showToast(err.message, "warn", "Sync not started"); return; }
+  IW_STATE.syncing = Date.now();
+  if (CURRENT_ROUTE === "inv-watch") refresh();
+  showToast("Reading Acumatica now. This page updates when it finishes, usually within a minute or two.", "ok", "Sync now", 8000);
+  const started = IW_STATE.syncing;
+  while (IW_STATE.syncing === started && Date.now() - started < 6 * 60000) {
+    await new Promise(r => setTimeout(r, 5000));
+    try {
+      const { data } = await _supa.from("sync_heartbeats").select("name, last_ok, note").eq("name", "inv-watch-sync").maybeSingle();
+      if (data && data.last_ok && data.last_ok !== before && Date.parse(data.last_ok) >= started - 1000) {
+        IW_STATE.syncing = 0;
+        await _iwLoad();
+        if (CURRENT_ROUTE === "inv-watch") refresh();
+        const err = /^ERROR /.test(String(data.note || ""));
+        showToast(err ? `The read failed: ${String(data.note).slice(6, 160)}` : `Read from Acumatica just now: ${String(data.note || "").replace(/^incremental: /, "")}`, err ? "warn" : "ok", "Sync now", 9000);
+        return;
+      }
+    } catch (_) {}
+  }
+  if (IW_STATE.syncing === started) {
+    IW_STATE.syncing = 0;
+    if (CURRENT_ROUTE === "inv-watch") refresh();
+    showToast("Acumatica did not answer within 6 minutes. The next scheduled read is within 5 minutes; this page picks it up by itself.", "warn", "Sync now", 12000);
+  }
 }
 async function _iwProbe() {
   try {
@@ -671,16 +764,37 @@ async function _iwLoadLedger(pn, refs) {
 
 /* ---------------- render ---------------- */
 
+// How fresh the two Acumatica feeds behind this page are. Both are read
+// by server functions on a schedule, whether or not anyone has the page
+// open; this page re-reads what they stored every 2 minutes.
+function _iwAge(iso) { const t = iso ? Date.parse(iso) : NaN; return Number.isFinite(t) ? Math.max(0, Math.round((Date.now() - t) / 60000)) : null; }
+function _iwAgeText(m) { return m == null ? "never" : m < 1 ? "just now" : m < 90 ? `${m} min ago` : m < 2880 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`; }
+function _iwFeeds() {
+  const tx = _iwAge(IW_STATE.heartbeat && IW_STATE.heartbeat.last_ok), loc = _iwAge(IW_STATE.hbLoc && IW_STATE.hbLoc.last_ok);
+  const txErr = !!(IW_STATE.heartbeat && /^ERROR /.test(String(IW_STATE.heartbeat.note || "")));
+  return { tx, loc, txErr, txStale: tx == null || tx > IW_STALE_TX_MIN, locStale: loc == null || loc > IW_STALE_LOC_MIN };
+}
 function _iwSyncLine() {
   const hb = IW_STATE.heartbeat, s = IW_STATE.sync || {};
   if (!hb && !s.lastRunAt) return `<span class="text-warn">${(IW_STATE.config && IW_STATE.config.enabled) ? "Sync is on. Waiting for the first run." : "Sync is off. Check the Acumatica feed, then press Sync now to turn it on."}</span>`;
-  const last = hb && hb.last_ok ? new Date(hb.last_ok) : null;
-  const mins = last ? Math.round((Date.now() - last.getTime()) / 60000) : null;
-  const stale = mins == null || mins > 45;
-  const err = hb && /^ERROR /.test(String(hb.note || ""));
+  const f = _iwFeeds();
+  const dot = (bad) => `<span style="color:var(${bad ? "--crit" : "--ok"})">●</span>`;
   const progress = !s.backfillDone ? ` · first load in progress${s.backfillNext ? " (through " + esc(s.backfillNext) + ")" : ""}` : "";
   const since = s.flagSince ? ` · documents since ${esc(_iwMd(s.flagSince))}` : "";
-  return `<span class="${stale || err ? "text-warn bold" : "dim"}">Acumatica read ${mins == null ? "never" : mins < 90 ? mins + " min ago" : Math.round(mins / 60) + " h ago"}${progress}${err ? " · " + esc(String(hb.note).slice(0, 160)) : ""}${since} · this page refreshes itself every 5 minutes</span>`;
+  const reading = IW_STATE.syncing ? ` · <span class="text-warn bold">reading Acumatica now…</span>` : "";
+  return `<span class="tiny">${dot(f.txStale || f.txErr)} <span class="${f.txStale || f.txErr ? "text-warn bold" : "dim"}" title="Adjustments, transfers and receipts, read from Acumatica (inquiry LM Planner Inventory Transactions) every 5 minutes">Acumatica transactions read ${_iwAgeText(f.tx)}</span>
+    <span class="dim">·</span> ${dot(f.locStale)} <span class="${f.locStale ? "text-warn bold" : "dim"}" title="On hand by location, read from Acumatica every 2 minutes. This is what In hold now is built from.">stock by location read ${_iwAgeText(f.loc)}</span>
+    <span class="dim">· page updated ${_iwAgeText(_iwAge(IW_STATE.lastLoadAt ? new Date(IW_STATE.lastLoadAt).toISOString() : null))}, again every 2 minutes${progress}${since}</span>${reading}</span>`;
+}
+function _iwStaleBanner() {
+  if (!IW_STATE.heartbeat && !IW_STATE.hbLoc) return "";
+  const f = _iwFeeds();
+  const bits = [];
+  if (f.txErr) bits.push(`The last read of Acumatica transactions failed: ${esc(String(IW_STATE.heartbeat.note).slice(6, 200))}`);
+  else if (f.tx != null && f.tx > 30) bits.push(`Acumatica transactions were last read ${_iwAgeText(f.tx)}. New adjustments and hold moves are not showing.`);
+  if (f.loc != null && f.loc > 15) bits.push(`Stock by location was last read ${_iwAgeText(f.loc)}. In hold now may be out of date.`);
+  if (!bits.length) return "";
+  return `<div class="banner warn" style="margin:8px 0"><div class="bold">Not reading from Acumatica</div><div class="tiny" style="margin-top:4px">${bits.join(" ")} Press <strong>Sync now</strong>. If it does not clear, the Acumatica login used by the planner may need resetting.</div></div>`;
 }
 function _iwSetupHtml() {
   return `<div class="banner warn" style="margin:10px 0">
@@ -811,7 +925,7 @@ function renderInvWatch() {
         </div>
       </div>
       <div class="tiny" style="margin:2px 0 6px">${_iwSyncLine()}</div>
-      ${IW_STATE.error ? _iwSetupHtml() : ""}
+      ${IW_STATE.error ? _iwSetupHtml() : _iwStaleBanner()}
       ${!ready ? `<div class="empty tiny muted">Loading…</div>` : `
       <div class="iw-strip">
         <div class="iw-stat" onclick="_iwSetScope('now')"><div class="iw-stat-label">Out, with stock stuck</div><div class="iw-stat-value ${nOut ? "text-crit" : ""}">${nOut}</div><div class="dim tiny">0 available, pieces in hold</div></div>
@@ -834,7 +948,15 @@ function renderInvWatch() {
 }
 
 if (typeof window !== "undefined") {
-  Object.assign(window, { _iwOpenPart, _iwOpenDoc, _iwDraftRisk, _iwDraftDoc, _iwDraftFlag, _iwDraftDigest, _iwAnswer, _iwClose, _iwReopen, _iwRunNow, _iwProbe, _iwReload, _iwSetView, _iwSetFilter, _iwSetSearch, _iwSetContacts, _iwSetScope, _iwToggleSel, _iwSelAll, _iwClearSel, _iwDraftSelected, _iwToggleSummary, _iwDraftSummary });
+  Object.assign(window, { _iwOpenPart, _iwOpenDoc, _iwDraftRisk, _iwDraftDoc, _iwDraftFlag, _iwDraftDigest, _iwAnswer, _iwClose, _iwReopen, _iwRunNow, _iwProbe, _iwReload, _iwSetView, _iwSetFilter, _iwSetSearch, _iwSetContacts, _iwSetScope, _iwToggleSel, _iwSelAll, _iwClearSel, _iwDraftSelected, _iwGoToPart, _iwHoldPill, _iwToggleSummary, _iwDraftSummary });
+  if (!window.__iwHoldTimer) {
+    const holdTick = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (Date.now() - IW_HOLD.at >= IW_HOLD_REFRESH_MS) _iwLoadHold();
+    };
+    window.__iwHoldTimer = setInterval(holdTick, 30000);
+    setTimeout(holdTick, 3000);
+  }
   if (!window.__iwTimer) {
     window.__iwTimer = setInterval(_iwTick, 60000);
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", _iwTick);

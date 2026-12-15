@@ -131,7 +131,8 @@ create policy inv_watch_inbox_anon_select on public.inv_watch_inbox for select t
 --      usable       sum of the locations the inventory sync lists for the part
 --      stuck        physical - usable, never more than physical - available
 --      hold_ledger  net of every transaction line at a hold location
---      last_in_*    the latest transfer into hold
+--      last_in_*    the latest transfer into hold (date, document, user,
+--                   from-location, to-location)
 --    The hold locations are named here and in the partial index; if the
 --    list in config.holdLocations changes, change both.
 create index if not exists inv_transactions_hold on public.inv_transactions (pn, tran_date)
@@ -143,7 +144,12 @@ usable as (select pn, sum(qty) as usable from public.part_locations where locati
 hold as (select pn, sum(direction * qty) as hold_ledger from public.inv_transactions
          where upper(location) in ('INVHOLD','LMHOLD') and released is not false group by pn),
 -- the last move into hold from a usable location (not hold to hold)
-last_in as (select distinct on (t.pn) t.pn, t.tran_date as last_in_date, t.ref_nbr as last_in_ref, t.created_by as last_in_by
+-- last_in_from / last_in_to: where that move came from and went to, so an
+-- email can say "600 in INVHOLD, moved from LM0417 on 12/14"
+last_in as (select distinct on (t.pn) t.pn, t.tran_date as last_in_date, t.ref_nbr as last_in_ref, t.created_by as last_in_by,
+                   t.location as last_in_to,
+                   (select o.location from public.inv_transactions o
+                     where o.ref_nbr = t.ref_nbr and o.pn = t.pn and o.direction = -1 limit 1) as last_in_from
             from public.inv_transactions t
             where upper(t.location) in ('INVHOLD','LMHOLD') and t.direction = 1 and t.kind = 'transfer' and t.released is not false
               and not exists (select 1 from public.inv_transactions o
@@ -158,7 +164,8 @@ x as (select w.pn, w.physical, coalesce(u.usable, 0) as usable,
 -- deletes and re-inserts part_locations every two minutes, and a reader
 -- uses this count to tell a partial read from a complete one
 meta as (select count(*) as sentinels from wh)
-select x.pn, x.physical, x.usable, x.stuck, coalesce(h.hold_ledger, 0) as hold_ledger, li.last_in_date, li.last_in_ref, li.last_in_by, m.sentinels
+select x.pn, x.physical, x.usable, x.stuck, coalesce(h.hold_ledger, 0) as hold_ledger, li.last_in_date, li.last_in_ref, li.last_in_by, m.sentinels,
+       li.last_in_from, li.last_in_to
 from x cross join meta m left join hold h using (pn) left join last_in li using (pn)
 where x.stuck > 0;
 

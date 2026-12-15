@@ -102,7 +102,8 @@ test("stock moved to hold a few days after its receipt, with no adjustments, rea
   assert.ok(h.evidence.whereToLook.includes("RECEIVING"));
   const e = W.emailFor(h, { now: NOW });
   // The email states what moved and asks why. The verdict stays behind the scenes.
-  assert.match(e.body, /^Good afternoon,\n\nThis is an automated message\. Our system flagged the item below and needs a reason for it\.\n\n172 of 18175 were moved (from \S+ )?to INVHOLD on 11\/17 on WIR000040984\. Can you let me know why they were moved\?\n\nThank you,$/);
+  assert.match(e.body, /^Good afternoon,\n\nThis is an automated message\. Can you please locate the part below and let me know why it was moved\? If it is good, move it back so it shows as available\.\n\n18175\n172 moved (from \S+ )?to INVHOLD on 11\/17 on WIR000040984\.\n\nThank you,$/);
+  assert.equal(e.subject, "Please locate 18175 - 172 moved to INVHOLD");
   assert.ok(!/came in on|here somewhere/.test(e.body));
 });
 
@@ -137,7 +138,7 @@ test("a hold move that mixes unbacked and real stock is split, and the email say
   assert.equal(h.verdict, "NEVER THERE");
   assert.deepEqual(h.split, { unbacked: 18, backed: 26 });
   assert.ok(h.evidence.lines.some(x => /largest: CIA00001200 on 2026-07-14, \+18 at LM0101, keyed at this same rack/.test(x)));
-  assert.match(W.emailFor(h, { now: NOW }).body, /44 of P20 were moved (from \S+ )?to INVHOLD on \d+\/\d+ on WIR000041500\. Can you let me know why they were moved\?/);
+  assert.match(W.emailFor(h, { now: NOW }).body, /P20\n44 moved (from \S+ )?to INVHOLD on \d+\/\d+ on WIR000041500\./);
 });
 
 test("unbacked stock keyed at one rack is not blamed on a hold move from another rack", () => {
@@ -232,7 +233,7 @@ test("adjustment two days after a receipt reads as a receiving error", () => {
   const L = [poRc("P4", "RC000000777", "2026-11-10", 100), adj("P4", "WIA9", "2026-11-12", 20, "RECEIVING")];
   const r = run(L, "WIA9::P4::ADJ");
   assert.equal(r.verdict, "RECEIVING ERROR");
-  assert.match(W.emailFor(r, { now: NOW }).body, /20 of P4 were adjusted in at RECEIVING on 11\/12 on WIA9\. Can you count RECEIVING and let me know why they were added\?/);
+  assert.match(W.emailFor(r, { now: NOW }).body, /count the location below and let me know why it was adjusted in\?\n\nP4\n20 adjusted in at RECEIVING on 11\/12 on WIA9\./);
 });
 
 test("count-backed adjust-in under max possible is quiet; count-backed adjust-out still asks why", () => {
@@ -241,7 +242,7 @@ test("count-backed adjust-in under max possible is quiet; count-backed adjust-ou
   const L2 = [poRc("P6", "RC1", "2026-08-01", 100), adj("P6", "CIA3", "2026-10-01", -25, "LM0101", { pi_ref: "PI10" })];
   const r = run(L2, "CIA3::P6::ADJ");
   assert.equal(r.verdict, "NEEDS A LOOK");
-  assert.match(W.emailFor(r, { now: NOW }).body, /25 of P6 were adjusted out at LM0101 on 10\/1 on CIA3\. Can you let me know why they were adjusted out\?/);
+  assert.match(W.emailFor(r, { now: NOW }).body, /let me know why the part below was adjusted out\?\n\nP6\n25 adjusted out at LM0101 on 10\/1 on CIA3\./);
   assert.equal(W.checkFixed(r, L2, CFG).fixed, true, "already counted: it only needs a reason");
 });
 
@@ -331,7 +332,7 @@ test("every generated email follows the wording rules", () => {
       assert.ok(e.body.includes(d.ref_nbr) && e.subject.includes(d.ref_nbr));
     }
   }
-  assert.match(W.emailForDoc(docs.find(d => d.ref_nbr === "WIA3"), { now: new Date(2026, 11, 14, 9, 0) }).body, /11 of P11 were adjusted out at LM0102 today on WIA3\./);
+  assert.match(W.emailForDoc(docs.find(d => d.ref_nbr === "WIA3"), { now: new Date(2026, 11, 14, 9, 0) }).body, /P11\n11 adjusted out at LM0102 today on WIA3\./);
 });
 
 const HF = (o) => Object.assign({ key: "K", pn: "18175", ref_nbr: "WIR000040984", type: "HOLD_IN", status: "open", qty: 172, value: 500, tran_date: "2026-12-01", location: "INVHOLD",
@@ -369,11 +370,11 @@ test("documents: one row per transfer, hold moves and adjustments kept apart", (
   const docs = W.groupDocs(flags);
   assert.deepEqual(docs.map(d => [d.ref_nbr, d.kind, d.parts, d.pieces, d.value, d.open, d.notEmailed]), [["WIR1", "hold", 2, 15, 150, 2, 1], ["WIA1", "adjustment", 2, 5, 50, 1, 1]]);
   const e = W.emailForDoc(docs[0], { now: new Date(2026, 11, 14, 8, 0, 0) });
-  assert.equal(e.subject, "WIR1 - 2 parts moved to INVHOLD");
-  assert.match(e.body, /2 parts were moved to INVHOLD on 12\/1 on WIR1:\n10 of A from LM0404\n5 of B from LM0404\nCan you let me know why these were moved\?\n\nThank you,$/);
+  assert.equal(e.subject, "Please locate - WIR1 - 2 parts moved to INVHOLD");
+  assert.match(e.body, /Can you please locate the parts below and let me know why they were moved\? If they are good, move them back so they show as available\.\n\nWIR1 - 2 parts moved to INVHOLD on 12\/1\n10 of A from LM0404\n5 of B from LM0404\n\nThank you,$/);
   assert.deepEqual(W.emailViolations(e.body), []);
   const many = W.groupDocs(Array.from({ length: 20 }, (_, i) => HF({ key: "k" + i, pn: "P" + i, ref_nbr: "WIR9" })))[0];
-  assert.match(W.docText(many, many.flags, new Date(0), 12), /and 8 more parts on the same document\nCan you let me know why these were moved\?$/);
+  assert.match(W.docText(many, many.flags, new Date(0), 12), /\n172 of P11 from LM0404\nand 8 more parts on the same document$/);
 });
 
 test("every email opens by saying it is automated, and still passes the wording rules", () => {
@@ -388,24 +389,29 @@ test("every email opens by saying it is automated, and still passes the wording 
     assert.match(m.body, /^Good morning,\n\nThis is an automated message\./);
     assert.deepEqual(W.emailViolations(m.body), [], m.body);
   }
-  assert.match(W.emailForRisk(risk, { now }).body, /We have 0 of 53U00001 available and 600 are in hold \(moved today on WIR000043929\)\. Can you check them today, move back what is good and let me know why they were moved\?/);
-  assert.match(W.emailForRisk(loose, { now }).body, /We have 2 of 19719 available, about 2 days of use, and 8 are on hand but not in a usable location\. Can you find them today and let me know why they are not available\?/);
+  const re = W.emailForRisk(Object.assign({}, risk, { desc: "CLIP, 5/8 E-CLIP STEERING SHAFT", lastFrom: "LM0417", lastTo: "INVHOLD" }), { now });
+  assert.equal(re.subject, "Please locate 53U00001 - 600 in hold, 0 available");
+  assert.match(re.body, /Can you please locate the part below and let me know why it was moved\? If it is good, move it back so it shows as available\.\n\n53U00001 - CLIP, 5\/8 E-CLIP STEERING SHAFT\n600 in INVHOLD, moved from LM0417 today on WIR000043929\. 0 available, needed today\.\n\nThank you,$/);
+  // Without the from-location the line still reads.
+  assert.match(W.emailForRisk(risk, { now }).body, /\n\n53U00001\n600 in hold, moved today on WIR000043929\. 0 available, needed today\./);
+  assert.match(W.emailForRisk(loose, { now }).body, /\n\n19719\n8 on hand but not in a usable location\. 2 available, about 2 days of use, needed this week\./);
   // A part with stock in hold that the line is not short of yet: same facts, no "today".
   const calm = Object.assign(W.riskOf({ onHand: 198, daily: 17.6, ltWeeks: 2 }, 700), { pn: "16U00002", inHold: true, lastRef: "WIR000043929", lastDate: "2026-12-14" });
   assert.equal(calm.level, null);
   const ce = W.emailForRisk(calm, { now });
-  assert.match(ce.body, /flagged the item below and needs a reason for it\.\n\nWe have 198 of 16U00002 available, about 11 days of use, and 700 are in hold \(moved today on WIR000043929\)\. Can you check them, move back what is good and let me know why they were moved\?/);
+  assert.match(ce.body, /\n\n16U00002\n700 in hold, moved today on WIR000043929\. 198 available, about 11 days of use\.\n\nThank you,$/);
   assert.deepEqual(W.emailViolations(ce.body), []);
   const unused = Object.assign(W.riskOf({ onHand: 40, daily: 0, ltWeeks: 2 }, 5), { pn: "X1", inHold: true, lastRef: "" });
-  assert.match(W.emailForRisk(unused, { now }).body, /We have 40 of X1 available and 5 are in hold\. Can you check them, move back what is good and let me know why they were moved\?/);
+  assert.match(W.emailForRisk(unused, { now }).body, /\n\nX1\n5 in hold\. 40 available\.\n/);
   const d = W.buildDigest({ urgent: [risk], fresh: [it], notFixed: [it] }, { now });
   assert.equal(d.subject, "Adjustments and hold moves to look into - 12/14");
   assert.deepEqual(d.lines.map(l => [l.n, l.section, l.action, l.keys, l.ref_nbr]), [[1, "urgent", "followup", ["K"], "WIR000043929"], [2, "fresh", "emailed", ["K", "K2"], "WIR000040984"], [3, "notFixed", "followup", ["K", "K2"], "WIR000040984"]]);
   assert.deepEqual(d.lines[1].items, [{ key: "K", pn: "18175" }, { key: "K2", pn: "18328" }]);
   assert.deepEqual(d.lines[0].items, [{ key: "K", pn: "53U00001" }]);
-  assert.match(d.body, /\n\nNeeded on the line now:\n\n1\. We have 0 of 53U00001 available and 600 are in hold \(moved on 12\/14 on WIR000043929\)\./);   // dated, never "today": it may be sent a day late
+  assert.match(d.body, /\n\nNeeded on the line:\n\n1\. 53U00001\n600 in hold, moved on 12\/14 on WIR000043929\. 0 available, needed today\./);   // dated, never "today": it may be sent a day late
   assert.ok(!/\btoday on\b/.test(d.body));
-  assert.match(d.body, /\n\n2\. 2 parts were moved to INVHOLD on 12\/1 on WIR000040984:\n172 of 18175 from LM0404\n172 of 18328 from LM0404\nCan you let me know why these were moved\?/);
+  assert.match(d.body, /\n\nMoved to hold:\n\n2\. WIR000040984 - 2 parts moved to INVHOLD on 12\/1\n172 of 18175 from LM0404\n172 of 18328 from LM0404\n/);
+  assert.match(d.body, /\n\n3\. WIR000040984 - 2 parts moved to INVHOLD on 12\/1\n172 of 18175 from LM0404\n172 of 18328 from LM0404\nCan you let me know why this is still showing\?\n\nPlease reply with the number and the reason\.\n\nThank you,$/);
 });
 
 test("picking the daily email: the line's needs first and every day, then documents, follow-ups after 3 workdays, weekly re-ask, two strikes go to purchasing", () => {
@@ -449,17 +455,21 @@ test("draft selected: one numbered email for hand-picked parts, documents and ad
   const f3 = HF({ key: "WIA2::C::ADJ", pn: "C", ref_nbr: "WIA2", type: "ADJ_IN", location: "LM0301", qty: 132, tran_date: "2026-12-08", emailed_at: "2026-12-09T12:00:00Z" });
   const doc = W.groupDocs([f1, f2])[0];
   const m = W.buildSelection({ parts: [out, part], docs: [{ doc, flags: doc.flags }], flags: [f1, f3] }, { now });
-  assert.equal(m.subject, "Adjustments and hold moves to look into - 12/15 2:45 PM");
+  assert.equal(m.subject, "Adjustments and hold moves to look into - 12/15 2:45 PM");   // mixed: not only parts to locate
   assert.deepEqual(m.lines.map(l => [l.n, l.section, l.action, l.keys, l.ref_nbr]), [
     [1, "parts", "followup", ["WIR000043929::53U00001::HOLD"], "WIR000043929"],
     [2, "parts", "emailed", ["WIR000043929::16U00002::HOLD"], "WIR000043929"],
     [3, "docs", "emailed", ["WIA1::A::ADJ", "WIA1::B::ADJ"], "WIA1"],
     [4, "flags", "followup", ["WIA2::C::ADJ"], "WIA2"],          // f1 is already in the document: not asked twice
   ]);
-  assert.match(m.body, /^Good afternoon,\n\nThis is an automated message\. Our system flagged the items below and needs a reason for each one\.\n\nPlease reply with the number and the reason\.\n\nParts in hold:\n\n1\. We have 0 of 53U00001 available and 600 are in hold \(moved on 12\/14 on WIR000043929\)\. Can you check them today/);
-  assert.match(m.body, /\n2\. We have 198 of 16U00002 available, about 11 days of use, and 700 are in hold \(moved on 12\/14 on WIR000043929\)\. Can you check them, move back/);
-  assert.match(m.body, /\n\nDocuments:\n\n3\. 2 parts were adjusted on 11\/24 on WIA1:\n9 of A adjusted in at RMSTOR-LM\n2 of B adjusted in at RMSTOR-LM\nCan you let me know why these were adjusted\?/);
-  assert.match(m.body, /\n\nAdjusted in:\n\n4\. 132 of C were adjusted in at LM0301 on 12\/8 on WIA2\. Can you count LM0301 and let me know why they were added\?\n\nThank you,$/);
+  assert.match(m.body, /^Good afternoon,\n\nThis is an automated message\. Can you please look into the items below and let me know why each one was moved or adjusted\? Locate anything in hold and count anything adjusted in\.\n\nParts in hold:\n\n1\. 53U00001\n600 in hold, moved on 12\/14 on WIR000043929\. 0 available, needed today\./);
+  assert.match(m.body, /\n2\. 16U00002\n700 in hold, moved on 12\/14 on WIR000043929\. 198 available, about 11 days of use\./);
+  assert.match(m.body, /\n\nAdjusted:\n\n3\. WIA1 - 2 parts adjusted in on 11\/24\n9 of A at RMSTOR-LM\n2 of B at RMSTOR-LM\n\n4\. C\n132 adjusted in at LM0301 on 12\/8 on WIA2\.\n\nPlease reply with the number and the reason\.\n\nThank you,$/);
+  assert.equal((m.body.match(/Adjusted:/g) || []).length, 1);
   assert.deepEqual(W.emailViolations(m.body), []);
-  assert.equal(W.buildSelection({ parts: [part] }, { now: new Date(2026, 11, 15, 9, 5) }).subject, "Adjustments and hold moves to look into - 12/15 9:05 AM");
+  // Only parts to locate: the subject says so. One part: no numbers, no "reply with the number".
+  const one = W.buildSelection({ parts: [part] }, { now: new Date(2026, 11, 15, 9, 5) });
+  assert.equal(one.subject, "Please locate - 1 part in hold - 12/15 9:05 AM");
+  assert.match(one.body, /^Good morning,\n\nThis is an automated message\. Can you please locate the part below and let me know why it was moved\? If it is good, move it back so it shows as available\.\n\n16U00002\n700 in hold, moved on 12\/14 on WIR000043929\. 198 available, about 11 days of use\.\n\nThank you,$/);
+  assert.equal(W.buildSelection({ parts: [part, out] }, { now }).subject, "Please locate - 2 parts in hold - 12/15 2:45 PM");
 });

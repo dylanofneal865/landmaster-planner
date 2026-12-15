@@ -544,7 +544,7 @@ function planStuck({ stuckRows, parts, flags, cfg, nowIso, todayIso }) {
         ask: "", split: {}, evidence: { stuck: { physical: Number(row.physical) || 0, usable: Number(row.usable) || 0, hold_ledger: Number(row.hold_ledger) || 0 } }, updated_at: nowIso,
       });
     }
-    risks.push(Object.assign({}, r, { pn, desc: p.desc || "", inHold, lastRef: row.last_in_ref || "", lastDate: row.last_in_date || "", createdBy: row.last_in_by || "", keys }));
+    risks.push(Object.assign({}, r, { pn, desc: p.desc || "", inHold, lastRef: row.last_in_ref || "", lastDate: row.last_in_date || "", lastFrom: row.last_in_from || "", lastTo: row.last_in_to || "", createdBy: row.last_in_by || "", keys }));
   }
   // Stock that is no longer stuck at all: the fix is in.
   for (const f of flags || []) {
@@ -656,7 +656,8 @@ async function buildDigestState(supa, cfg, contacts, log, now, mem, readOpts) {
     const f = all.find(x => x.key === u.key);
     if (f) Object.assign(f, u.patch);
   }
-  all = all.filter(f => f.status !== "closed");
+  // The part description goes with each flag so the email can name the part.
+  all = all.filter(f => f.status !== "closed").map(f => Object.assign({}, f, { desc: (parts.get(f.pn) || {}).desc || "" }));
 
   const pick = Engine.pickDigest(all, { cfg, todayIso: et.iso, coverByPn, max: cfg.digestMax || 10, risks: sp.risks });
   // The email is read in Eastern time: the greeting follows that clock.
@@ -672,7 +673,7 @@ async function buildDigestState(supa, cfg, contacts, log, now, mem, readOpts) {
       out: lvl("out"), runningOut: lvl("urgent"), short: lvl("short"), stuckError: stuckErr, sentinels },
     // Parts the line is out of, or about to be, with stock stuck. The task
     // that sends the email tells purchasing about each new one the same day.
-    urgent: sp.risks.filter(r => r.level === "out" || r.level === "urgent").slice(0, 40).map(r => ({ pn: r.pn, desc: r.desc, level: r.level, avail: r.avail, daily: r.daily, cover: r.cover, stuck: r.stuck, coverIfReleased: r.coverIfReleased, inHold: r.inHold, lastRef: r.lastRef, lastDate: r.lastDate, createdBy: r.createdBy, keys: r.keys })),
+    urgent: sp.risks.filter(r => r.level === "out" || r.level === "urgent").slice(0, 40).map(r => ({ pn: r.pn, desc: r.desc, level: r.level, avail: r.avail, daily: r.daily, cover: r.cover, stuck: r.stuck, coverIfReleased: r.coverIfReleased, inHold: r.inHold, lastRef: r.lastRef, lastDate: r.lastDate, lastFrom: r.lastFrom, lastTo: r.lastTo, createdBy: r.createdBy, keys: r.keys })),
     forOwner: pick.forOwner.slice(0, 25).map(f => ({ key: f.key, pn: f.pn, ref_nbr: f.ref_nbr, qty: f.qty, verdict: f.verdict, type: f.type, created_by: f.created_by, followup_count: f.followup_count, emailed_at: f.emailed_at })),
   };
   const { error } = await supa.from("inv_watch_state").upsert({ key: "digest", data: digest, updated_at: digest.builtAt });
