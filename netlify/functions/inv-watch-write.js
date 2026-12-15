@@ -26,7 +26,7 @@
 
 const { createClient } = require("@supabase/supabase-js");
 
-const CONFIG_KEYS = ["holdLocations", "flagItemTypes", "minUnits", "minUsd", "flagLookbackDays", "historyComplete", "historyStart", "contacts", "digestMax", "ownUsers"];
+const CONFIG_KEYS = ["holdLocations", "flagItemTypes", "minUnits", "minUsd", "flagLookbackDays", "historyComplete", "historyStart", "contacts", "digestMax", "ownUsers", "flagStart"];
 const clean = (v, max) => String(v == null ? "" : v).trim().slice(0, max || 200);
 
 async function applyOp(supa, w, ctx) {
@@ -93,6 +93,7 @@ async function applyOp(supa, w, ctx) {
         }
         else if (k === "ownUsers") next[k] = (Array.isArray(inCfg[k]) ? inCfg[k] : String(inCfg[k]).split(",")).map(s => clean(s, 60)).filter(Boolean).slice(0, 20);
         else if (k === "historyComplete") next[k] = !!inCfg[k];
+        else if (k === "flagStart") { if (/^\d{4}-\d{2}-\d{2}$/.test(String(inCfg[k]))) next[k] = String(inCfg[k]); }
         else if (k === "historyStart") { if (/^\d{4}-\d{2}-\d{2}$/.test(String(inCfg[k]))) next[k] = String(inCfg[k]); }
         else { const n = Number(inCfg[k]); if (Number.isFinite(n) && n >= 0) next[k] = n; }
       }

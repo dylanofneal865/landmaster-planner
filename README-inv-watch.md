@@ -102,3 +102,47 @@ flag closes only when it has a reason and Acumatica shows the fix.
 
 The addresses come from Send to / CC on the tab (stored in
 `inv_watch_state.config.contacts`).
+
+## What the page is for (rework, 12/15/2026)
+
+Not running out of a part because of a transfer or an adjustment.
+
+**Line at risk.** The inventory sync stores what is physically in the
+warehouse per part and what sits in each usable location. The difference
+is stock that is in the building but cannot be used (hold, mostly). The
+view `inv_watch_stuck` works that out and lines it up with the hold
+ledger and the last transfer into hold. `riskOf()` in the engine then
+grades each part the planner buys or builds with:
+
+| Level | Rule (cover = available / use per workday) |
+|---|---|
+| out | nothing available, and the stuck stock would put at least a day back |
+| urgent | 5 workdays of cover or less |
+| short | cover under the lead time (or under 10 days when the lead time is shorter) |
+
+A part used less than once in about ten days is never graded above
+short. Open POs are not part of the grade; the page shows the next PO
+beside it. This does not depend on how far back the transaction history
+goes.
+
+**Adjusted in, not counted.** Every open adjust-in, with the days of
+cover the part would have if those pieces are not really there.
+
+**Documents.** Every adjustment and hold move since `config.flagStart`
+(a fixed date; nothing older is ever listed), one row per document. A
+move into hold or an adjust-out is flagged at $50 and up, or at any
+value when the part is thin (cover under the lead time) and the quantity
+is at least a day of use.
+
+No verdict labels are shown and no email quotes a receipt. The verdict
+logic still decides which adjustments are quiet (count-backed,
+corrections).
+
+A part the line needs with no open hold-move flag gets a flag of type
+`STUCK` so there is something to mark as sent and to record the reason
+against. It closes when a reason is in and nothing is stuck any more.
+
+The daily email leads with "Needed on the line now" (out and urgent
+parts, repeated every day until fixed), then one numbered item per
+document. Each stored line carries `keys` (every flag it covers) and
+`action` (`emailed` the first time, `followup` after).

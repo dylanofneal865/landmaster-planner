@@ -10,7 +10,7 @@ const Write = require("../netlify/functions/inv-watch-write.js");
 const I = Sync._internals;
 
 /* ---------- in-memory Supabase ---------- */
-const PK = { inv_transactions: "id", inv_watch_flags: "key", inv_watch_state: "key", sync_heartbeats: "name", audit: "id", parts: "pn", frame_schedule: "fg_sku", inv_watch_inbox: "id" };
+const PK = { inv_transactions: "id", inv_watch_flags: "key", inv_watch_state: "key", sync_heartbeats: "name", audit: "id", parts: "pn", frame_schedule: "fg_sku", inv_watch_inbox: "id", inv_watch_stuck: "pn" };
 let _autoId = 0;
 function mockSupa() {
   const tables = {};
@@ -493,4 +493,106 @@ test("config: the daily email's addresses are cleaned before they are stored", a
   assert.equal(r.ok, true);
   const c = supa.T("inv_watch_state").get("config").data.contacts;
   assert.deepEqual(c, { to: ["inventory@whisperev.com"], cc: ["doneal@whisperusa.com"] });
+});
+
+/* ---------- list start, stuck stock, run-out risk ---------- */
+
+test("the list has a fixed first day: moving it back looks at every part again, and nothing older shows", async () => {
+  const supa = mockSupa();
+  const feed = { rows: baseFeed() };
+  let r = await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const flags = supa.T("inv_watch_flags");
+  assert.equal(flags.has("WIA00000003::B::ADJ"), false, "60 days old: before the default 30-day window");
+  // Purchasing sets the first day of the list to 70 days ago.
+  const set = await Write._applyOp(supa, { op: "setConfig", config: { flagStart: iso(-70) }, by: "t" }, {});
+  assert.equal(set.ok, true);
+  r = await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(supa.T("inv_watch_state").get("sync").data.flagSince, iso(-70));
+  assert.equal(flags.get("WIA00000003::B::ADJ").status, "open", "now inside the list");
+  // Then forward to 5 days ago: the untouched older ones go, one that was sent stays.
+  flags.get("WIA00000003::B::ADJ").status = "emailed"; flags.get("WIA00000003::B::ADJ").emailed_at = new Date().toISOString();
+  await Write._applyOp(supa, { op: "setConfig", config: { flagStart: iso(-5) }, by: "t" }, {});
+  r = await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(flags.get("WIA00000010::A::ADJ").closed_how, "withdrawn", "10 days old, nobody acted on it");
+  assert.equal(flags.get("WIA00000003::B::ADJ").status, "emailed", "already sent to inventory: kept");
+  assert.equal(flags.get("WIR000000020::A::HOLD").status, "open", "2 days old: inside the list");
+  assert.equal((await Write._applyOp(supa, { op: "setConfig", config: { flagStart: "last month" }, by: "t" }, {})).config.flagStart, iso(-5), "a bad date is ignored");
+});
+
+test("a cheap move into hold is flagged when the line is thin on the part", async () => {
+  const supa = mockSupa();
+  const rc = (pn, ref, d, q) => feedRow({ RefNbr: ref, DocType: "Receipt", TranType: "RCP", Date: d, Part: pn, Location: "RECEIVING", Qty: String(q), Direction: "1", POReceipt: ref, SourceModule: "PO", UnitCost: "0.20" });
+  const hold = (pn, ref) => feedRow({ RefNbr: ref, DocType: "Transfer", TranType: "TRX", Date: iso(-1), Part: pn, Location: "LM0417", ToLocation: "INVHOLD", Qty: "100", Direction: "-1", UnitCost: "0.20" });
+  supa.T("parts").set("A", { pn: "A", data: { itemType: "base_bom", cost: 0.2, onHand: 40, daily: 20, ltWeeks: 2 } });     // 2 days of cover
+  supa.T("parts").set("B", { pn: "B", data: { itemType: "base_bom", cost: 0.2, onHand: 4000, daily: 20, ltWeeks: 2 } });   // plenty
+  const feed = { rows: [rc("A", "RC1", iso(-40), 500), hold("A", "WIR000000001"), rc("B", "RC2", iso(-40), 5000), hold("B", "WIR000000002")] };
+  const r = await Sync._runInvWatchSync({ supa, env: ENV, log: quiet, fetchImpl: fakeFetch(feed) });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual([...supa.T("inv_watch_flags").keys()], ["WIR000000001::A::HOLD"]);   // $20 each: only the thin one
+});
+
+test("stuck stock: a flag is opened only when the line needs it and no hold move already covers it", () => {
+  const cfg = I.configFromEnv({}, {});
+  const parts = new Map([
+    ["OUT", { itemType: "base_bom", onHand: 0, daily: 4.4, ltWeeks: 1.5, cost: 0.22, desc: "CLIP" }],
+    ["SOON", { itemType: "base_bom", onHand: 81, daily: 28.265, ltWeeks: 18, cost: 3 }],
+    ["FINE", { itemType: "base_bom", onHand: 5000, daily: 10, ltWeeks: 2, cost: 1 }],
+    ["FG", { itemType: "do_not_order", onHand: 0, daily: 1, ltWeeks: 2, cost: 9000 }],
+    ["WAS", { itemType: "base_bom", onHand: 900, daily: 10, ltWeeks: 2, cost: 1 }],
+  ]);
+  const stuckRows = [
+    { pn: "OUT", physical: 600, usable: 0, stuck: 600, hold_ledger: 600, last_in_date: "2026-12-14", last_in_ref: "WIR000043929", last_in_by: "JMyers" },
+    { pn: "SOON", physical: 783, usable: 523, stuck: 260, hold_ledger: 0, last_in_date: null, last_in_ref: null, last_in_by: null },
+    { pn: "FINE", physical: 5100, usable: 5000, stuck: 100, hold_ledger: 100 }, { pn: "FG", physical: 3, usable: 0, stuck: 3, hold_ledger: 3 },
+    { pn: "WAS", physical: 950, usable: 900, stuck: 50, hold_ledger: 50 }, { pn: "NOT-IN-PLANNER", physical: 5, usable: 0, stuck: 5, hold_ledger: 5 },
+  ];
+  const flags = [
+    { key: "WIR000043929::OUT::HOLD", pn: "OUT", type: "HOLD_IN", status: "open", qty: 600 },
+    { key: "STUCK::WAS::2026-12-01", pn: "WAS", type: "STUCK", status: "open", qty: 50 },
+    { key: "STUCK::GONE::2026-12-01", pn: "GONE", type: "STUCK", status: "emailed", emailed_at: "2026-12-02T10:00:00Z", qty: 9 },
+    { key: "STUCK::DONE::2026-12-01", pn: "DONE", type: "STUCK", status: "answered", emailed_at: "2026-12-02T10:00:00Z", reason: "found at LM0404, moved back", qty: 9 },
+  ];
+  const sp = I.planStuck({ stuckRows, parts, flags, cfg, nowIso: "2026-12-15T12:00:00Z", todayIso: "2026-12-15" });
+  assert.deepEqual(sp.risks.map(r => [r.pn, r.level, r.inHold, r.keys]), [["OUT", "out", true, ["WIR000043929::OUT::HOLD"]], ["SOON", "urgent", false, ["STUCK::SOON::2026-12-15"]]]);
+  assert.deepEqual(sp.inserts.map(f => [f.key, f.type, f.qty, f.value, f.status]), [["STUCK::SOON::2026-12-15", "STUCK", 260, 780, "open"]]);
+  const u = Object.fromEntries(sp.updates.map(x => [x.key, x.patch]));
+  assert.equal(u["STUCK::WAS::2026-12-01"].closed_how, "withdrawn", "no longer short and nobody was asked");
+  assert.ok(u["STUCK::GONE::2026-12-01"].fixed_at && !u["STUCK::GONE::2026-12-01"].status, "nothing stuck any more: fixed, still needs the reason");
+  assert.equal(u["STUCK::DONE::2026-12-01"].closed_how, "fixed", "reason + nothing stuck = closed");
+  // Next run: the flag opened above is reused, not duplicated.
+  const again = I.planStuck({ stuckRows, parts, flags: flags.concat(sp.inserts), cfg, nowIso: "2026-12-16T12:00:00Z", todayIso: "2026-12-16" });
+  assert.deepEqual(again.inserts, []);
+  assert.deepEqual(again.risks.find(r => r.pn === "SOON").keys, ["STUCK::SOON::2026-12-15"]);
+});
+
+test("daily email: parts the line is out of lead it, then one numbered item per document", async () => {
+  const supa = mockSupa();
+  supa.T("parts").set("A", { pn: "A", data: { itemType: "base_bom", cost: 2, onHand: 0, daily: 5, ltWeeks: 2, desc: "CLIP" } });
+  supa.T("parts").set("B", { pn: "B", data: { itemType: "base_bom", cost: 2, onHand: 500, daily: 5, ltWeeks: 2 } });
+  supa.T("parts").set("C", { pn: "C", data: { itemType: "base_bom", cost: 2, onHand: 10, daily: 5, ltWeeks: 6 } });
+  supa.T("inv_watch_stuck").set("A", { pn: "A", physical: 600, usable: 0, stuck: 600, hold_ledger: 600, last_in_date: iso(-1), last_in_ref: "WIR000000050", last_in_by: "JMyers" });
+  supa.T("inv_watch_stuck").set("C", { pn: "C", physical: 90, usable: 10, stuck: 80, hold_ledger: 0, last_in_date: null, last_in_ref: null, last_in_by: null });
+  const hf = (o) => flagRow(Object.assign({ type: "HOLD_IN", ref_nbr: "WIR000000050", location: "INVHOLD", to_location: "INVHOLD", from_location: "LM0417", tran_date: iso(-1), created_by: "JMyers" }, o));
+  supa.T("inv_watch_flags").set("H1", hf({ key: "H1", pn: "A", qty: 600 }));
+  supa.T("inv_watch_flags").set("H2", hf({ key: "H2", pn: "B", qty: 40 }));
+  supa.T("inv_watch_flags").set("H3", hf({ key: "H3", pn: "D", qty: 7 }));
+  const cfg = I.configFromEnv({}, {});
+  const d = await I.buildDigestState(supa, cfg, { to: ["inventory@whisperev.com"], cc: [] }, () => {}, new Date());
+  assert.deepEqual(d.lines.map(l => [l.n, l.section, l.action, l.keys]), [[1, "urgent", "emailed", ["H1"]], [2, "urgent", "emailed", [`STUCK::C::${I.easternParts(new Date()).iso}`]], [3, "fresh", "emailed", ["H2", "H3"]]]);
+  assert.match(d.body, /Needed on the line now:\n\n1\. We have 0 of A available and 600 are in hold \(moved on \d+\/\d+ on WIR000000050\)\./);
+  assert.match(d.body, /\n2\. We have 10 of C available, about 2 days of use, and 80 are on hand but not in a usable location\./);
+  assert.match(d.body, /\n3\. 2 parts were moved to INVHOLD on \d+\/\d+ on WIR000000050:\n40 of B from LM0417\n7 of D from LM0417\nCan you let me know why these were moved\?/);
+  assert.deepEqual(require("../lib/inv-watch-engine.js").emailViolations(d.body), []);
+  assert.deepEqual(d.urgent.map(u => [u.pn, u.level, u.stuck]), [["A", "out", 600], ["C", "urgent", 80]]);
+  assert.deepEqual([d.counts.out, d.counts.runningOut, d.counts.urgent, d.counts.fresh], [1, 1, 2, 1]);
+  assert.equal(supa.T("inv_watch_flags").get(d.lines[1].keys[0]).type, "STUCK");
+  // The email went out: the task records each key with the line's own action, and the sync applies it.
+  await supa.from("inv_watch_inbox").insert(d.lines.flatMap(l => l.keys.map(k => ({ action: l.action, flag_key: k, by: "daily email" }))));
+  const r = await I.processInbox(supa, () => {});
+  assert.deepEqual([r.applied, r.failed], [4, 0]);
+  const d2 = await I.buildDigestState(supa, cfg, { to: ["inventory@whisperev.com"], cc: [] }, () => {}, new Date());
+  assert.deepEqual(d2.lines.map(l => [l.section, l.action, l.keys.length]), [["urgent", "followup", 1], ["urgent", "followup", 1]], "still out: asked again the next day; the document is not repeated");
 });

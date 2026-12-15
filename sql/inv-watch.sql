@@ -48,7 +48,7 @@ create index if not exists inv_transactions_ref     on public.inv_transactions (
 create table if not exists public.inv_watch_flags (
   key            text primary key,           -- ref nbr :: pn :: ADJ | HOLD
   pn             text not null,
-  type           text not null,              -- ADJ_IN | ADJ_OUT | HOLD_IN
+  type           text not null,              -- ADJ_IN | ADJ_OUT | HOLD_IN | STUCK (no document: stock in no usable location)
   ref_nbr        text not null,
   tran_date      date,
   created_on     timestamptz,
@@ -124,3 +124,34 @@ create index if not exists inv_watch_inbox_source on public.inv_watch_inbox (sou
 alter table public.inv_watch_inbox enable row level security;
 drop policy if exists inv_watch_inbox_anon_select on public.inv_watch_inbox;
 create policy inv_watch_inbox_anon_select on public.inv_watch_inbox for select to anon using (true);
+
+-- 5. Stock that is in the building but in no usable location (hold, mostly).
+--    Built from part_locations, which the inventory sync already fills:
+--      physical     warehouse on-hand (the __warehouse__ row)
+--      usable       sum of the locations the inventory sync lists for the part
+--      stuck        physical - usable, never more than physical - available
+--      hold_ledger  net of every transaction line at a hold location
+--      last_in_*    the latest transfer into hold
+--    The hold locations are named here and in the partial index; if the
+--    list in config.holdLocations changes, change both.
+create index if not exists inv_transactions_hold on public.inv_transactions (pn, tran_date)
+  where upper(location) in ('INVHOLD','LMHOLD');
+
+create or replace view public.inv_watch_stuck with (security_invoker = true) as
+with wh as (select pn, sum(qty) as physical from public.part_locations where location = '__warehouse__' group by pn),
+usable as (select pn, sum(qty) as usable from public.part_locations where location <> '__warehouse__' group by pn),
+hold as (select pn, sum(direction * qty) as hold_ledger from public.inv_transactions
+         where upper(location) in ('INVHOLD','LMHOLD') and released is not false group by pn),
+last_in as (select distinct on (pn) pn, tran_date as last_in_date, ref_nbr as last_in_ref, created_by as last_in_by
+            from public.inv_transactions
+            where upper(location) in ('INVHOLD','LMHOLD') and direction = 1 and kind = 'transfer' and released is not false
+            order by pn, tran_date desc, created_on desc nulls last),
+x as (select w.pn, w.physical, coalesce(u.usable, 0) as usable,
+             least(w.physical - coalesce(u.usable, 0),
+                   w.physical - greatest(coalesce(nullif(p.data->>'onHand', '')::numeric, 0), 0)) as stuck
+      from wh w left join usable u using (pn) left join public.parts p on p.pn = w.pn)
+select x.pn, x.physical, x.usable, x.stuck, coalesce(h.hold_ledger, 0) as hold_ledger, li.last_in_date, li.last_in_ref, li.last_in_by
+from x left join hold h using (pn) left join last_in li using (pn)
+where x.stuck > 0;
+
+grant select on public.inv_watch_stuck to anon, authenticated;

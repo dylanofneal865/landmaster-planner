@@ -101,8 +101,9 @@ test("stock moved to hold a few days after its receipt, with no adjustments, rea
   assert.ok(h.evidence.whereToLook.includes("RMSTOR-LM"));
   assert.ok(h.evidence.whereToLook.includes("RECEIVING"));
   const e = W.emailFor(h, { now: NOW });
-  assert.match(e.body, /^Good afternoon,\n\nThis is an automated message\. Our system flagged the item below and needs a reason for it\.\n\n172 of 18175 went to INVHOLD on 11\/17 on WIR000040984\. 170 came in on RC000006213, so these are here somewhere\./);
-  assert.match(e.body, /let me know why they were moved\?\n\nThank you,$/);
+  // The email states what moved and asks why. The verdict stays behind the scenes.
+  assert.match(e.body, /^Good afternoon,\n\nThis is an automated message\. Our system flagged the item below and needs a reason for it\.\n\n172 of 18175 were moved (from \S+ )?to INVHOLD on 11\/17 on WIR000040984\. Can you let me know why they were moved\?\n\nThank you,$/);
+  assert.ok(!/came in on|here somewhere/.test(e.body));
 });
 
 test("18199-2: 26 moved LM0101 -> INVHOLD by JMyers are covered by receipts, and fixed once moved back", () => {
@@ -136,7 +137,7 @@ test("a hold move that mixes unbacked and real stock is split, and the email say
   assert.equal(h.verdict, "NEVER THERE");
   assert.deepEqual(h.split, { unbacked: 18, backed: 26 });
   assert.ok(h.evidence.lines.some(x => /largest: CIA00001200 on 2026-07-14, \+18 at LM0101, keyed at this same rack/.test(x)));
-  assert.match(W.emailFor(h, { now: NOW }).body, /18 of these trace back to adjustments with no receipt behind them, and 26 are covered by receipts\./);
+  assert.match(W.emailFor(h, { now: NOW }).body, /44 of P20 were moved (from \S+ )?to INVHOLD on \d+\/\d+ on WIR000041500\. Can you let me know why they were moved\?/);
 });
 
 test("unbacked stock keyed at one rack is not blamed on a hold move from another rack", () => {
@@ -231,7 +232,7 @@ test("adjustment two days after a receipt reads as a receiving error", () => {
   const L = [poRc("P4", "RC000000777", "2026-11-10", 100), adj("P4", "WIA9", "2026-11-12", 20, "RECEIVING")];
   const r = run(L, "WIA9::P4::ADJ");
   assert.equal(r.verdict, "RECEIVING ERROR");
-  assert.match(W.emailFor(r, { now: NOW }).body, /RC000000777 received 100 on 11\/10\./);
+  assert.match(W.emailFor(r, { now: NOW }).body, /20 of P4 were adjusted in at RECEIVING on 11\/12 on WIA9\. Can you count RECEIVING and let me know why they were added\?/);
 });
 
 test("count-backed adjust-in under max possible is quiet; count-backed adjust-out still asks why", () => {
@@ -240,7 +241,7 @@ test("count-backed adjust-in under max possible is quiet; count-backed adjust-ou
   const L2 = [poRc("P6", "RC1", "2026-08-01", 100), adj("P6", "CIA3", "2026-10-01", -25, "LM0101", { pi_ref: "PI10" })];
   const r = run(L2, "CIA3::P6::ADJ");
   assert.equal(r.verdict, "NEEDS A LOOK");
-  assert.match(W.emailFor(r, { now: NOW }).body, /Count PI10 came up 25 short\. Can you let me know why\?/);
+  assert.match(W.emailFor(r, { now: NOW }).body, /25 of P6 were adjusted out at LM0101 on 10\/1 on CIA3\. Can you let me know why they were adjusted out\?/);
   assert.equal(W.checkFixed(r, L2, CFG).fixed, true, "already counted: it only needs a reason");
 });
 
@@ -320,46 +321,113 @@ test("every generated email follows the wording rules", () => {
   }
   const L2 = [poRc("P11", "RC000000901", "2026-09-01", 90), adj("P11", "WIA3", "2026-12-14", -11, "LM0102")];
   const today = W.findTriggers(L2, CFG).map(t => Object.assign({}, t, W.investigate(t, L2, { cfg: CFG })));
-  const all = W.emailForList(flags.filter(f => !f.quiet).concat(today), { now: new Date(2026, 11, 14, 9, 0) });
-  assert.deepEqual(W.emailViolations(all.body), []);
-  assert.match(all.body, /^Good morning,/);
-  assert.match(all.body, /adjusted out at LM0102 today on WIA3/);
+  const docs = W.groupDocs(flags.filter(f => !f.quiet).concat(today).map(f => Object.assign({ status: "open" }, f)));
+  assert.ok(docs.length >= 2);
+  for (const d of docs) {
+    for (const followUp of [false, true]) {
+      const e = W.emailForDoc(d, { now: new Date(2026, 11, 14, 9, 0), followUp });
+      assert.deepEqual(W.emailViolations(e.body), [], e.body);
+      assert.match(e.body, /^Good morning,/);
+      assert.ok(e.body.includes(d.ref_nbr) && e.subject.includes(d.ref_nbr));
+    }
+  }
+  assert.match(W.emailForDoc(docs.find(d => d.ref_nbr === "WIA3"), { now: new Date(2026, 11, 14, 9, 0) }).body, /11 of P11 were adjusted out at LM0102 today on WIA3\./);
+});
+
+const HF = (o) => Object.assign({ key: "K", pn: "18175", ref_nbr: "WIR000040984", type: "HOLD_IN", status: "open", qty: 172, value: 500, tran_date: "2026-12-01", location: "INVHOLD",
+  to_location: "INVHOLD", from_location: "LM0404", created_by: "JMyers", followup_count: 0 }, o);
+
+test("run-out risk: out, this week, short of lead time, and nothing when the stuck stock would not help", () => {
+  assert.equal(W.riskOf({ onHand: 0, daily: 4.4, ltWeeks: 1.5 }, 600).level, "out");                 // 53U00001 on 12/15
+  const r = W.riskOf({ onHand: 81, daily: 28.265, ltWeeks: 18 }, 260);                                // 2-11167 on 12/15
+  assert.deepEqual([r.level, r.cover, r.coverIfReleased, r.leadDays], ["urgent", 2.9, 12.1, 90]);
+  assert.equal(W.riskOf({ onHand: 198, daily: 17.6, ltWeeks: 4 }, 700).level, "short");                // 11 days of cover, 20-day lead
+  assert.equal(W.riskOf({ onHand: 198, daily: 17.6, ltWeeks: 1 }, 700).level, null);                   // 11 days, could be bought in 5
+  assert.equal(W.riskOf({ onHand: 26, daily: 2.309, ltWeeks: 2 }, 0).level, null);                     // nothing stuck
+  assert.equal(W.riskOf({ onHand: 0, daily: 10, ltWeeks: 4 }, 5).level, null);                         // half a day: releasing it changes nothing
+  assert.equal(W.riskOf({ onHand: 0, daily: 0, ltWeeks: 4 }, 100).level, null);                        // not used
+  assert.equal(W.riskOf({ onHand: 0, daily: 0.022, ltWeeks: 4 }, 1).level, "short");                   // used about once every two months: not "needed now"
+  assert.equal(W.riskOf({ onHand: -8, daily: 0.32, ltWeeks: 4 }, 30).level, "out");
+  assert.equal(W.coverWithout({ onHand: 30, daily: 2 }, 16), 7);
+  assert.equal(W.coverWithout({ onHand: 10, daily: 2 }, 16), 0);
+});
+
+test("a cheap part the line is thin on is still flagged; a cheap part with plenty is not", () => {
+  const t = { type: "HOLD_IN", qty: 100, value: 22 };
+  assert.equal(W.isMaterial(t, CFG), false);
+  assert.equal(W.isMaterialOrNeeded(t, CFG, { onHand: 40, daily: 20, ltWeeks: 2 }), true);     // 2 days of cover left
+  assert.equal(W.isMaterialOrNeeded(t, CFG, { onHand: 4000, daily: 20, ltWeeks: 2 }), false);  // 200 days of cover
+  assert.equal(W.isMaterialOrNeeded(t, CFG, null), false);
+  assert.equal(W.isMaterialOrNeeded({ type: "ADJ_IN", qty: 100, value: 22 }, CFG, { onHand: 40, daily: 20, ltWeeks: 2 }), false);   // stock added, not taken away
+  assert.equal(W.isMaterialOrNeeded({ type: "HOLD_IN", qty: 5, value: 22 }, CFG, { onHand: 40, daily: 20, ltWeeks: 2 }), false);    // a quarter of a day
+});
+
+test("documents: one row per transfer, hold moves and adjustments kept apart", () => {
+  const flags = [HF({ key: "a", pn: "A", ref_nbr: "WIR1", qty: 10, value: 100 }), HF({ key: "b", pn: "B", ref_nbr: "WIR1", qty: 5, value: 50, status: "emailed", emailed_at: "2026-12-10T12:00:00Z" }),
+    HF({ key: "c", pn: "C", ref_nbr: "WIA1", type: "ADJ_IN", location: "LM0101", qty: 3, value: 30 }), HF({ key: "d", pn: "D", ref_nbr: "WIA1", type: "ADJ_OUT", location: "LM0102", qty: 2, value: 20, status: "closed" }),
+    HF({ key: "s", pn: "S", type: "STUCK", ref_nbr: "" })];
+  const docs = W.groupDocs(flags);
+  assert.deepEqual(docs.map(d => [d.ref_nbr, d.kind, d.parts, d.pieces, d.value, d.open, d.notEmailed]), [["WIR1", "hold", 2, 15, 150, 2, 1], ["WIA1", "adjustment", 2, 5, 50, 1, 1]]);
+  const e = W.emailForDoc(docs[0], { now: new Date(2026, 11, 14, 8, 0, 0) });
+  assert.equal(e.subject, "WIR1 - 2 parts moved to INVHOLD");
+  assert.match(e.body, /2 parts were moved to INVHOLD on 12\/1 on WIR1:\n10 of A from LM0404\n5 of B from LM0404\nCan you let me know why these were moved\?\n\nThank you,$/);
+  assert.deepEqual(W.emailViolations(e.body), []);
+  const many = W.groupDocs(Array.from({ length: 20 }, (_, i) => HF({ key: "k" + i, pn: "P" + i, ref_nbr: "WIR9" })))[0];
+  assert.match(W.docText(many, many.flags, new Date(0), 12), /and 8 more parts on the same document\nCan you let me know why these were moved\?$/);
 });
 
 test("every email opens by saying it is automated, and still passes the wording rules", () => {
-  const f = { key: "K", pn: "18175", ref_nbr: "WIR000040984", trigger: "HOLD_IN", verdict: W.VERDICTS.NEVER_THERE, qty: 172, value: 500, tran_date: "2026-12-01", location: "INVHOLD",
-    from_location: "LM0404", created_by: "JMyers", split: { unbacked: 145, backed: 27 }, evidence: {} };
+  const f = HF({});
   const now = new Date(2026, 11, 14, 8, 0, 0);
-  for (const m of [W.emailFor(f, { now }), W.emailFor(f, { now, followUp: true }), W.emailForList([f, f], { now }), W.buildDigest({ fresh: [f], followUps: [f], notFixed: [f] }, { now })]) {
+  const doc = W.groupDocs([f, HF({ key: "K2", pn: "18328" })])[0];
+  const risk = Object.assign(W.riskOf({ onHand: 0, daily: 4.4, ltWeeks: 1.5 }, 600), { pn: "53U00001", inHold: true, lastRef: "WIR000043929", lastDate: "2026-12-14", keys: ["K"] });
+  const loose = Object.assign(W.riskOf({ onHand: 2, daily: 1, ltWeeks: 4 }, 8), { pn: "19719", inHold: false, lastRef: "", keys: ["K"] });
+  const it = { doc, flags: doc.flags };
+  for (const m of [W.emailFor(f, { now }), W.emailFor(f, { now, followUp: true }), W.emailFor(HF({ type: "STUCK", ref_nbr: "" }), { now }), W.emailForDoc(doc, { now }), W.emailForRisk(risk, { now }), W.emailForRisk(loose, { now }),
+    W.buildDigest({ urgent: [risk, loose], fresh: [it], followUps: [it], notFixed: [it] }, { now })]) {
     assert.match(m.body, /^Good morning,\n\nThis is an automated message\./);
     assert.deepEqual(W.emailViolations(m.body), [], m.body);
   }
-  const d = W.buildDigest({ fresh: [f], followUps: [], notFixed: [f] }, { now });
+  assert.match(W.emailForRisk(risk, { now }).body, /We have 0 of 53U00001 available and 600 are in hold \(moved today on WIR000043929\)\. Can you check them today, move back what is good and let me know why they were moved\?/);
+  assert.match(W.emailForRisk(loose, { now }).body, /We have 2 of 19719 available, about 2 days of use, and 8 are on hand but not in a usable location\. Can you find them today and let me know why they are not available\?/);
+  const d = W.buildDigest({ urgent: [risk], fresh: [it], notFixed: [it] }, { now });
   assert.equal(d.subject, "Adjustments and hold moves to look into - 12/14");
-  assert.deepEqual(d.lines.map(l => [l.n, l.section]), [[1, "fresh"], [2, "notFixed"]]);
-  assert.ok(d.body.includes("WIR000040984"));
-  const sameDay = W.buildDigest({ fresh: [Object.assign({}, f, { tran_date: "2026-12-14" })] }, { now });
-  assert.ok(sameDay.body.includes("on 12/14 on WIR000040984") && !/\btoday\b/.test(sameDay.body));   // may be sent a day late
+  assert.deepEqual(d.lines.map(l => [l.n, l.section, l.action, l.keys, l.ref_nbr]), [[1, "urgent", "followup", ["K"], "WIR000043929"], [2, "fresh", "emailed", ["K", "K2"], "WIR000040984"], [3, "notFixed", "followup", ["K", "K2"], "WIR000040984"]]);
+  assert.deepEqual(d.lines[1].items, [{ key: "K", pn: "18175" }, { key: "K2", pn: "18328" }]);
+  assert.deepEqual(d.lines[0].items, [{ key: "K", pn: "53U00001" }]);
+  assert.match(d.body, /\n\nNeeded on the line now:\n\n1\. We have 0 of 53U00001 available and 600 are in hold \(moved on 12\/14 on WIR000043929\)\./);   // dated, never "today": it may be sent a day late
+  assert.ok(!/\btoday on\b/.test(d.body));
+  assert.match(d.body, /\n\n2\. 2 parts were moved to INVHOLD on 12\/1 on WIR000040984:\n172 of 18175 from LM0404\n172 of 18328 from LM0404\nCan you let me know why these were moved\?/);
 });
 
-test("picking the daily email: new first by cover, follow-ups after 3 workdays, weekly re-ask, two strikes go to purchasing", () => {
+test("picking the daily email: the line's needs first and every day, then documents, follow-ups after 3 workdays, weekly re-ask, two strikes go to purchasing", () => {
   const today = "2026-12-14";   // Monday
-  const fl = (o) => Object.assign({ key: "k", pn: "P", status: "open", value: 100, followup_count: 0, verdict: W.VERDICTS.NEVER_THERE }, o);
+  const fl = (o) => HF(Object.assign({ key: "k", pn: "P", ref_nbr: "DOC-" + (o.key || "k"), value: 100, verdict: W.VERDICTS.NEVER_THERE }, o));
   const flags = [
-    fl({ key: "n1", pn: "LOW", value: 60 }), fl({ key: "n2", pn: "HIGH", value: 5000 }),
+    fl({ key: "n1", pn: "LOW", value: 60 }), fl({ key: "n2", pn: "HIGH", value: 5000 }), fl({ key: "n3", pn: "HIGH2", value: 10, ref_nbr: "DOC-n2" }),
     fl({ key: "fixed", fixed_at: "2026-12-10T00:00:00Z" }),
-    fl({ key: "bom", verdict: W.VERDICTS.USED_NOT_RECORDED }),
+    fl({ key: "bom", verdict: W.VERDICTS.USED_NOT_RECORDED, type: "ADJ_OUT" }),
     fl({ key: "f_due", status: "emailed", emailed_at: "2026-12-09T12:00:00Z" }),      // Wed -> Mon = 3 workdays
     fl({ key: "f_notyet", status: "emailed", emailed_at: "2026-12-10T12:00:00Z" }),   // Thu -> Mon = 2 workdays
     fl({ key: "f_twice", status: "emailed", emailed_at: "2026-12-01T12:00:00Z", followup_count: 2 }),
     fl({ key: "a_due", status: "answered", reason: "r", answered_at: "2026-12-07T12:00:00Z", emailed_at: "2026-12-01T12:00:00Z" }),
     fl({ key: "a_reasked", status: "answered", reason: "r", answered_at: "2026-11-20T12:00:00Z", emailed_at: "2026-12-10T12:00:00Z" }),
     fl({ key: "closed", status: "closed" }),
+    fl({ key: "mine", created_by: "doneal" }),
+    fl({ key: "u_new", pn: "OUT1" }), fl({ key: "u_asked", pn: "OUT2", status: "emailed", emailed_at: "2026-12-12T12:00:00Z", followup_count: 5 }),
+    fl({ key: "u_stuck", pn: "OUT3", type: "STUCK", ref_nbr: "" }), fl({ key: "u_mine", pn: "OUT4", created_by: "doneal" }),
   ];
-  const p = W.pickDigest(flags, { todayIso: today, coverByPn: { LOW: 1.5, HIGH: 40 } });
-  assert.deepEqual(p.fresh.map(f => f.key), ["n1", "n2"]);
-  assert.deepEqual(p.followUps.map(f => f.key), ["f_due"]);
-  assert.deepEqual(p.notFixed.map(f => f.key), ["a_due"]);
-  assert.deepEqual(p.forOwner.map(f => f.key).sort(), ["bom", "f_twice"]);
-  assert.equal(W.pickDigest(Array.from({ length: 30 }, (_, i) => fl({ key: "x" + i })), { todayIso: today }).fresh.length, 10);
+  const risk = (pn, level, keys, cover) => ({ pn, level, rank: level === "out" ? 0 : level === "urgent" ? 1 : 2, cover: cover || 0, daily: 1, stuck: 10, inHold: true, keys });
+  const p = W.pickDigest(flags, { todayIso: today, coverByPn: { LOW: 1.5, HIGH: 40 }, cfg: { ownUsers: ["doneal"] },
+    risks: [risk("SHORT1", "short", ["n2"], 9), risk("OUT2", "urgent", ["u_asked"], 2), risk("OUT1", "out", ["u_new"]), risk("OUT3", "out", ["u_stuck"]), risk("OUT4", "out", ["u_mine"]), risk("GONE", "out", ["nope"])] });
+  assert.deepEqual(p.urgent.map(r => [r.pn, r.action]), [["OUT1", "emailed"], ["OUT3", "emailed"], ["OUT2", "followup"]]);   // asked again daily, however many times before
+  assert.deepEqual(p.fresh.map(i => [i.doc.ref_nbr, i.flags.map(f => f.key)]), [["DOC-n1", ["n1"]], ["DOC-n2", ["n2", "n3"]]]);
+  assert.deepEqual(p.followUps.map(i => i.flags.map(f => f.key)), [["f_due"]]);
+  assert.deepEqual(p.notFixed.map(i => i.flags.map(f => f.key)), [["a_due"]]);
+  assert.deepEqual(p.forOwner.map(f => f.key).sort(), ["bom", "f_twice", "mine", "u_mine"]);
+  const many = Array.from({ length: 30 }, (_, i) => fl({ key: "x" + i }));
+  assert.equal(W.pickDigest(many, { todayIso: today }).fresh.length, 10);
+  const d = W.buildDigest(p, { now: new Date(2026, 11, 14, 7, 0, 0) });
+  assert.deepEqual(W.emailViolations(d.body), []);
+  assert.equal(d.count, 7);
 });

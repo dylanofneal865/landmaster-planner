@@ -6,17 +6,24 @@
    the Backup Buy Queue, the part drawer and "Flag for count" all call
    into it. Its page is one click away: "Count ledger" in this header).
 
-   WHAT THIS PAGE IS
-   Every inventory adjustment and every move into a hold location,
-   already investigated by the sync (netlify/functions/inv-watch-sync.js
-   + lib/inv-watch-engine.js): what was received, what was used, what
-   adjustments added, the last count, a verdict, and the ask. One button
-   drafts the email to inventory. A flag stays open until a reason is on
-   it AND Acumatica shows the fix.
+   WHAT THIS PAGE IS FOR
+   Not running out of a part because of a transfer or an adjustment.
+     1. LINE AT RISK -- parts the line is out of, or about to be, while
+        pieces sit in hold (or anywhere else that is not a usable
+        location). Built from what is physically in the warehouse vs
+        what is in usable locations right now, so it does not depend on
+        how far back the transaction history goes.
+     2. ADJUSTED IN, NOT COUNTED -- stock the planner is counting on that
+        only exists because of an adjustment.
+     3. DOCUMENTS -- every adjustment and hold move since the list start
+        (config.flagStart), one row per document, until inventory says
+        why AND Acumatica shows the fix.
 
    ISOLATION CONTRACT
-     * READS inv_watch_flags, inv_transactions, inv_watch_state,
-       sync_heartbeats (own row) and DB.parts (on-hand / daily / cost).
+     * READS inv_watch_flags, inv_watch_stuck (view), inv_transactions,
+       inv_watch_state, sync_heartbeats (own row), DB.parts,
+       DB.partLocations and open PO lines (_buildOpenPOLineIndex,
+       read-only) for the "next PO" column.
      * WRITES only through /.netlify/functions/inv-watch-write, plus the
        send-to addresses in DB.settings.invWatch.
      * Never calls partsWithStatus / queueParts. Never writes on-hand.
@@ -25,20 +32,24 @@
    ===================================================== */
 
 const IW_STATE = {
-  flags: null, loading: false, error: null, setupMissing: false,
-  filter: "open",            // open | emailed | answered | followup | closed | all
-  verdict: "",
-  search: "",
+  flags: null, stuck: [], stuckError: null, digest: null,
+  loading: false, error: null, setupMissing: false,
+  view: "risk",              // risk | docs | adjin | closed
+  filter: "open",            // documents: open | notsent | followup | answered | all
+  search: "", showShort: false,
   heartbeat: null, sync: null, config: null,
   summary: null, summaryOpen: false, summaryLoading: false,
+  lastLoadAt: 0, drawer: null,
   _supaWait: 0, _waiting: false,
 };
 const IW_WRITE_URL = "/.netlify/functions/inv-watch-write";
 const IW_PROBE_URL = "/.netlify/functions/inv-watch-probe";
+const IW_REFRESH_MS = 5 * 60000;
 
 function _iwTodayIso() { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; }
 function _iwBy() { return (typeof _ccName === "function" && _ccName()) || "planner"; }
 function _iwCfg() { return Object.assign({}, IW_STATE.config || {}); }
+function _iwMd(iso) { const m = String(iso || "").match(/^(\d{4})-(\d{2})-(\d{2})/); return m ? `${+m[2]}/${+m[3]}` : ""; }
 function _iwContacts() {
   const local = (typeof DB !== "undefined" && DB && DB.settings && DB.settings.invWatch) || {};
   const shared = (IW_STATE.config && IW_STATE.config.contacts) || {};
@@ -48,7 +59,7 @@ function _iwContacts() {
 }
 function _iwSetContacts(field, value) {
   if (!DB.settings || typeof DB.settings !== "object") DB.settings = {};
-  const cur = Object.assign({}, DB.settings.invWatch || {});
+  const cur = Object.assign({}, _iwContacts(), DB.settings.invWatch || {});
   cur[field] = String(value || "").split(/[;,]/).map(s => s.trim()).filter(Boolean);
   DB.settings.invWatch = cur;
   if (typeof saveDB === "function") { try { saveDB(); } catch (_) {} }
@@ -67,11 +78,14 @@ async function _iwLoad() {
   IW_STATE.loading = true; IW_STATE.error = null;
   try {
     const since = new Date(Date.now() - 30 * 86400000).toISOString();
-    const [open, closed, hb, st] = await Promise.all([
-      _supa.from("inv_watch_flags").select("*").neq("status", "closed").order("tran_date", { ascending: false }).limit(2000),
+    const [open, closed, hb, st, stuck, sy] = await Promise.all([
+      _supa.from("inv_watch_flags").select("*").neq("status", "closed").order("tran_date", { ascending: false }).limit(3000),
       _supa.from("inv_watch_flags").select("*").eq("status", "closed").neq("closed_how", "withdrawn").gte("closed_at", since).order("closed_at", { ascending: false }).limit(500),
       _supa.from("sync_heartbeats").select("name, last_ok, note").eq("name", "inv-watch-sync").maybeSingle(),
-      _supa.from("inv_watch_state").select("key, data"),
+      _supa.from("inv_watch_state").select("key, data").in("key", ["config", "digest"]),
+      _supa.from("inv_watch_stuck").select("*").limit(3000),
+      // Only the four fields this page shows: the sync row also carries the sync's own working lists.
+      _supa.from("inv_watch_state").select("lastRunAt:data->>lastRunAt, backfillDone:data->backfillDone, backfillNext:data->>backfillNext, flagSince:data->>flagSince").eq("key", "sync").maybeSingle(),
     ]);
     const err = open.error || closed.error || st.error;
     if (err) {
@@ -82,7 +96,15 @@ async function _iwLoad() {
     IW_STATE.setupMissing = false;
     IW_STATE.flags = (open.data || []).concat(closed.data || []);
     IW_STATE.heartbeat = hb.data || null;
-    for (const r of st.data || []) { if (r.key === "sync") IW_STATE.sync = r.data; if (r.key === "config") IW_STATE.config = r.data; }
+    IW_STATE.stuck = stuck.error ? [] : (stuck.data || []);
+    IW_STATE.stuckError = stuck.error ? String(stuck.error.message || stuck.error) : null;
+    for (const r of st.data || []) {
+      if (r.key === "config") IW_STATE.config = r.data;
+      if (r.key === "digest") IW_STATE.digest = r.data;
+    }
+    const sd = (sy && sy.data && (sy.data.data || sy.data)) || {};
+    IW_STATE.sync = { lastRunAt: sd.lastRunAt || null, backfillDone: sd.backfillDone === true || sd.backfillDone === "true", backfillNext: sd.backfillNext || null, flagSince: sd.flagSince || null };
+    IW_STATE.lastLoadAt = Date.now();
   } catch (e) {
     IW_STATE.error = (e && e.message) || String(e);
     IW_STATE.flags = IW_STATE.flags || [];
@@ -109,6 +131,22 @@ function _iwRouteEnter(fromTimer) {
 }
 function _iwReload() { IW_STATE.flags = null; IW_STATE.summary = null; IW_STATE._supaWait = 0; _iwRouteEnter(); refresh(); }
 
+// The page keeps itself current: a tab left open overnight used to show
+// yesterday's list under a "synced just now" badge. Reloads only this
+// page's own data, only while this page is showing, and never while a
+// drawer is open or a box is being typed in.
+function _iwTick() {
+  if (typeof CURRENT_ROUTE === "undefined" || CURRENT_ROUTE !== "inv-watch") return;
+  if (typeof document === "undefined" || document.hidden) return;
+  if (IW_STATE.loading || IW_STATE.flags === null) return;
+  if (Date.now() - IW_STATE.lastLoadAt < IW_REFRESH_MS) return;
+  const bd = document.getElementById("drawer-bd"), md = document.getElementById("modal-bd");
+  if ((bd && bd.classList.contains("open")) || (md && md.classList.contains("open"))) return;
+  const ae = document.activeElement;
+  if (ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName || "")) return;
+  _iwLoad().then(() => { if (CURRENT_ROUTE === "inv-watch") refresh(); });
+}
+
 async function _iwPost(writes) {
   const resp = await fetch(IW_WRITE_URL, {
     method: "POST",
@@ -127,77 +165,184 @@ async function _iwPost(writes) {
   return body;
 }
 
-/* ---------------- derived rows (pure over IW_STATE + DB.parts) ---------------- */
+/* ---------------- derived (pure over IW_STATE + DB) ---------------- */
 
-function _iwPartInfo(pn) {
-  const p = (typeof DB !== "undefined" && DB && Array.isArray(DB.parts)) ? DB.parts.find(x => x && x.pn === pn) : null;
-  if (!p) return { desc: "", days: null, onHand: null, daily: null };
-  const onHand = Number(p.onHand), daily = Number(p.daily);
-  const days = (Number.isFinite(onHand) && Number.isFinite(daily) && daily > 0) ? onHand / daily : null;
-  return { desc: p.desc || "", days, onHand: Number.isFinite(onHand) ? onHand : null, daily: Number.isFinite(daily) ? daily : null };
+function _iwPartMap() {
+  const m = new Map();
+  if (typeof DB !== "undefined" && DB && Array.isArray(DB.parts)) for (const p of DB.parts) if (p && p.pn) m.set(p.pn, p);
+  return m;
 }
-function _iwRows() {
-  const today = _iwTodayIso(), cfg = _iwCfg();
-  return (IW_STATE.flags || []).map(f => {
-    const pi = _iwPartInfo(f.pn);
-    return Object.assign({}, f, {
-      desc: pi.desc, days: pi.days, onHandAvail: pi.onHand,
-      daysOpen: InvWatch.daysOpen(f, today),
-      followUpDue: InvWatch.needsFollowUp(f, today, cfg),
-      holdDays: f.type === "HOLD_IN" && !f.fixed_at ? InvWatch.daysOpen(f, today) : null,
-    });
-  });
+function _iwItemTypes() { return (_iwCfg().flagItemTypes || ["base_bom", "options", "service", "kit"]).map(x => String(x).toLowerCase()); }
+// The next open PO line for a part: { date, qty, po, total, late }. Read-only.
+function _iwPoIndex() { try { return (typeof _buildOpenPOLineIndex === "function") ? _buildOpenPOLineIndex() : null; } catch (_) { return null; } }
+function _iwNextPo(pn, idx, today) {
+  const arr = idx && idx.get(pn);
+  if (!arr || !arr.length) return null;
+  let best = null, total = 0;
+  for (const e of arr) {
+    total += Number(e.remaining) || 0;
+    const raw = (e.ln && e.ln.expectedDate) || (e.po && e.po.expectedDate) || "";
+    let d = "";
+    if (raw instanceof Date) { if (!isNaN(raw)) d = `${raw.getFullYear()}-${String(raw.getMonth() + 1).padStart(2, "0")}-${String(raw.getDate()).padStart(2, "0")}`; }
+    else if (/^\d{4}-\d{2}-\d{2}/.test(String(raw))) d = String(raw).slice(0, 10);
+    if (!best || (d && (!best.date || d < best.date))) best = { date: d, qty: Number(e.remaining) || 0, po: (e.po && (e.po.num || e.po.id)) || "" };
+  }
+  return Object.assign(best, { total, late: !!best.date && best.date < today });
 }
-function _iwVisible(rows) {
-  let out = rows;
-  const f = IW_STATE.filter;
-  if (f === "followup") out = out.filter(r => r.followUpDue);
-  else if (f !== "all") out = out.filter(r => r.status === f);
-  if (IW_STATE.verdict) out = out.filter(r => r.verdict === IW_STATE.verdict);
+function _iwCoverText(r) { return r.avail <= 0 ? "out" : `${fmtNum(r.cover, 1)} d`; }
+function _iwPoText(po) {
+  if (!po) return `<span class="dim">none open</span>`;
+  return `${po.date ? esc(_iwMd(po.date)) : "no date"}${po.late ? ' <span class="pill crit" style="font-size:9px">LATE</span>' : ""}<div class="dim tiny">${fmtNum(po.qty)}${po.po ? ` · <span class="mono">${esc(po.po)}</span>` : ""}</div>`;
+}
+// How a set of flags stands, in one label.
+function _iwStanding(flags, today, cfg) {
+  const live = flags.filter(f => f.status !== "closed");
+  if (!flags.length) return { label: "not tracked yet", cls: "", followUp: false, sent: null };
+  if (!live.length) return { label: "closed", cls: "ok", followUp: false, sent: null };
+  const reasons = live.filter(f => String(f.reason || "").trim()).length;
+  const fixed = live.filter(f => f.fixed_at).length;
+  const sentAt = live.map(f => f.emailed_at).filter(Boolean).sort().pop() || null;
+  const followUp = live.some(f => InvWatch.needsFollowUp(f, today, cfg) && !String(f.reason || "").trim());
+  let label, cls = "";
+  if (reasons === live.length) { label = fixed === live.length ? "reason in, fixed" : "reason in, not fixed"; cls = fixed === live.length ? "ok" : "warn"; }
+  else if (followUp) { label = `no answer since ${_iwMd(sentAt)}`; cls = "crit"; }
+  else if (sentAt) label = `asked ${_iwMd(sentAt)}`;
+  else label = "not asked yet";
+  if (reasons && reasons < live.length) label += ` · ${reasons} of ${live.length} reasons`;
+  return { label, cls, followUp, sent: sentAt, reasons, fixed, n: live.length };
+}
+function _iwBuild() {
+  const today = _iwTodayIso(), cfg = _iwCfg(), parts = _iwPartMap(), types = _iwItemTypes();
+  const flags = IW_STATE.flags || [];
+  const poIdx = _iwPoIndex();
+  const open = flags.filter(f => f.status !== "closed");
+  const byPn = new Map();
+  for (const f of open) { if (!byPn.has(f.pn)) byPn.set(f.pn, []); byPn.get(f.pn).push(f); }
+  const cover = (pn) => { const p = parts.get(pn); const d = p ? Number(p.daily) : 0; return (p && d > 0) ? Math.max(0, Number(p.onHand) || 0) / d : null; };
+
+  // 1. Line at risk.
+  const risks = [];
+  let stuckUsd = 0, stuckParts = 0;
+  for (const row of IW_STATE.stuck || []) {
+    const p = parts.get(row.pn);
+    if (!p) continue;
+    const stuck = Number(row.stuck) || 0;
+    stuckUsd += stuck * (Number(p.cost) || 0); stuckParts++;
+    if (types.length && !types.includes(String(p.itemType || "").toLowerCase())) continue;
+    const r = InvWatch.riskOf(p, stuck, cfg);
+    if (!r.level) continue;
+    const mine = (byPn.get(row.pn) || []).filter(f => (f.type === "HOLD_IN" && !f.fixed_at) || f.type === "STUCK");
+    // No cost on the part in the planner: use the unit value Acumatica put on the hold move.
+    const priced = mine.find(f => Number(f.qty) > 0 && Number(f.value) > 0);
+    const unit = Number(p.cost) || (priced ? Number(priced.value) / Number(priced.qty) : 0);
+    const inHold = (Number(row.hold_ledger) || 0) > 0 && (Number(row.hold_ledger) || 0) >= stuck * 0.5;
+    risks.push(Object.assign({}, r, {
+      pn: row.pn, desc: p.desc || "", supplier: p.supplier || "", inHold, physical: Number(row.physical) || 0, usable: Number(row.usable) || 0, holdLedger: Number(row.hold_ledger) || 0,
+      lastRef: row.last_in_ref || "", lastDate: row.last_in_date || "", createdBy: row.last_in_by || "",
+      value: stuck * unit, flags: mine, keys: mine.map(f => f.key),
+      nextPo: _iwNextPo(row.pn, poIdx, today), standing: _iwStanding(mine, today, cfg),
+    }));
+  }
+  risks.sort((a, b) => (a.rank - b.rank) || (a.cover - b.cover) || (b.daily - a.daily));
+
+  // 2. Adjusted in, not counted.
+  const adjIn = open.filter(f => f.type === "ADJ_IN" && !f.fixed_at).map(f => {
+    const p = parts.get(f.pn) || {};
+    const lead = Math.round((Number(p.ltWeeks) || 0) * 5);
+    const without = InvWatch.coverWithout(p, f.qty);
+    return Object.assign({}, f, { desc: p.desc || "", avail: p.onHand == null ? null : Number(p.onHand), cover: cover(f.pn), without, lead, nextPo: _iwNextPo(f.pn, poIdx, today),
+      thin: without != null && without <= Math.max(lead, 10), followUpDue: InvWatch.needsFollowUp(f, today, cfg) });
+  }).sort((a, b) => ((a.without == null ? 1e9 : a.without) - (b.without == null ? 1e9 : b.without)) || ((Number(b.value) || 0) - (Number(a.value) || 0)));
+
+  // 3. Documents.
+  const docs = InvWatch.groupDocs(open).map(d => {
+    const covers = d.flags.map(f => cover(f.pn)).filter(v => v != null);
+    return Object.assign(d, { minCover: covers.length ? Math.min.apply(null, covers) : null, standing: _iwStanding(d.flags, today, cfg), daysOpen: InvWatch.daysOpen({ tran_date: d.tran_date }, today) });
+  }).sort((a, b) => ((a.minCover == null ? 1e9 : a.minCover) - (b.minCover == null ? 1e9 : b.minCover)) || (b.value - a.value));
+  const closed = flags.filter(f => f.status === "closed");
+  return { today, cfg, parts, risks, adjIn, docs, closed, open, stuckUsd, stuckParts };
+}
+function _iwMatches(text) {
   const q = String(IW_STATE.search || "").toLowerCase().trim();
-  if (q) out = out.filter(r => `${r.pn} ${r.desc} ${r.ref_nbr} ${r.created_by} ${r.location} ${r.to_location}`.toLowerCase().includes(q));
-  // Days until the line is out first (unknown last), then dollars.
-  return out.slice().sort((a, b) => {
-    const da = a.days == null ? 1e9 : a.days, db = b.days == null ? 1e9 : b.days;
-    if (da !== db) return da - db;
-    return (Number(b.value) || 0) - (Number(a.value) || 0);
-  });
+  return !q || String(text || "").toLowerCase().includes(q);
+}
+function _iwDocVisible(d) {
+  const f = IW_STATE.filter;
+  if (f === "notsent" && !d.notEmailed) return false;
+  if (f === "followup" && !d.standing.followUp) return false;
+  if (f === "answered" && !(d.standing.reasons > 0)) return false;
+  return _iwMatches(`${d.ref_nbr} ${d.created_by} ${d.to} ${d.flags.map(x => x.pn).join(" ")}`);
 }
 
 /* ---------------- actions ---------------- */
 
-function _iwFlag(key) { return (IW_STATE.flags || []).find(f => f.key === key) || null; }
 async function _iwAfterWrite(msg) { await _iwLoad(); if (msg) showToast(msg, "ok"); if (CURRENT_ROUTE === "inv-watch") refresh(); }
-
-async function _iwDraft(key, followUp) {
-  const f = _iwFlag(key);
-  if (!f) { showToast("Flag not found — reload the page", "warn"); return; }
-  const e = InvWatch.emailFor(f, { followUp: !!followUp });
+function _iwMail(e) {
   const c = _iwContacts();
   if (!c.to.length) showToast("No inventory address saved. Add it under Send to on this page.", "warn", "Draft email");
   _openMailDraft(e.subject, e.body, c);
-  try { await _iwPost([{ op: "emailed", keys: [key], by: _iwBy(), followUp: !!followUp }]); await _iwAfterWrite(); }
-  catch (err) { showToast(`Drafted, but could not mark it emailed: ${err.message}`, "warn"); }
 }
-async function _iwDraftList() {
-  const rows = _iwVisible(_iwRows()).filter(r => r.status === "open" && r.verdict !== InvWatch.VERDICTS.USED_NOT_RECORDED).slice(0, 10);
-  if (!rows.length) { showToast("Nothing open to send", "warn"); return; }
-  const e = InvWatch.emailForList(rows, {});
-  const c = _iwContacts();
-  if (!c.to.length) showToast("No inventory address saved. Add it under Send to on this page.", "warn", "Draft email");
-  _openMailDraft(e.subject, e.body, c);
-  try { await _iwPost([{ op: "emailed", keys: rows.map(r => r.key), by: _iwBy() }]); await _iwAfterWrite(`Drafted ${rows.length} in one email`); }
-  catch (err) { showToast(`Drafted, but could not mark them emailed: ${err.message}`, "warn"); }
+async function _iwMarkSent(flags, forceFollowUp) {
+  const live = flags.filter(f => f.status !== "closed");
+  const first = live.filter(f => !f.emailed_at).map(f => f.key), again = live.filter(f => f.emailed_at).map(f => f.key);
+  const writes = [];
+  if (first.length) writes.push({ op: "emailed", keys: first, by: _iwBy() });
+  if (again.length && (forceFollowUp || !first.length)) writes.push({ op: "emailed", keys: again, by: _iwBy(), followUp: true });
+  if (!writes.length) return;
+  try { await _iwPost(writes); await _iwAfterWrite(); }
+  catch (err) { showToast(`Drafted, but could not mark it as sent: ${err.message}`, "warn"); }
 }
-async function _iwAnswer(key) {
+async function _iwDraftRisk(pn) {
+  const r = _iwBuild().risks.find(x => x.pn === pn);
+  if (!r) { showToast("Not on the list any more. Reload the page.", "warn"); return; }
+  _iwMail(InvWatch.emailForRisk(r, {}));
+  if (!r.flags.length) { showToast("Drafted. It will show as asked after the next sync starts tracking this part.", "ok", "Draft email", 7000); return; }
+  await _iwMarkSent(r.flags, true);
+}
+async function _iwDraftDoc(id, followUp) {
+  const d = _iwBuild().docs.find(x => x.id === id);
+  if (!d) { showToast("Document not found. Reload the page.", "warn"); return; }
+  const live = d.flags.filter(f => f.status !== "closed");
+  _iwMail(InvWatch.emailForDoc(d, { flags: live, followUp: !!followUp }));
+  await _iwMarkSent(live, !!followUp);
+}
+async function _iwDraftFlag(key, followUp) {
+  const f = (IW_STATE.flags || []).find(x => x.key === key);
+  if (!f) { showToast("Not found. Reload the page.", "warn"); return; }
+  _iwMail(InvWatch.emailFor(f, { followUp: !!followUp }));
+  await _iwMarkSent([f], !!followUp);
+}
+// Today's email, word for word what the planner stored for the daily send.
+async function _iwDraftDigest() {
+  const dg = IW_STATE.digest;
+  if (!dg || !dg.count) { showToast("Nothing to send right now.", "warn"); return; }
+  _openMailDraft(dg.subject, dg.body, { to: (dg.to && dg.to.length) ? dg.to : _iwContacts().to, cc: dg.cc || [] });
+  const first = [], again = [];
+  for (const l of dg.lines || []) for (const k of (l.keys || (l.key ? [l.key] : []))) (l.action === "followup" ? again : first).push(k);
+  const writes = [];
+  if (first.length) writes.push({ op: "emailed", keys: first, by: _iwBy() });
+  if (again.length) writes.push({ op: "emailed", keys: again, by: _iwBy(), followUp: true });
+  try { if (writes.length) await _iwPost(writes); await _iwAfterWrite(`Drafted today's email: ${dg.count} item${dg.count === 1 ? "" : "s"}`); }
+  catch (err) { showToast(`Drafted, but could not mark it as sent: ${err.message}`, "warn"); }
+}
+function _iwDrawerKeys() { return (IW_STATE.drawer && IW_STATE.drawer.keys) || []; }
+async function _iwAnswer() {
   const el = document.getElementById("iw-reason");
   const reason = el ? String(el.value || "").trim() : "";
   if (!reason) { showToast("Type the reason inventory gave first", "warn"); return; }
-  try { const r = await _iwPost([{ op: "answer", key, reason, by: _iwBy() }]); closeDrawer(); await _iwAfterWrite(r.results[0].status === "closed" ? "Reason saved — closed (Acumatica already shows the fix)" : "Reason saved — stays open until Acumatica shows the fix"); }
-  catch (err) { showToast(err.message, "warn", "Not saved"); }
+  const keys = _iwDrawerKeys().filter(k => { const f = (IW_STATE.flags || []).find(x => x.key === k); return f && f.status !== "closed"; });
+  if (!keys.length) { showToast("Nothing open to save this against yet. Reload after the next sync.", "warn"); return; }
+  try {
+    const r = await _iwPost(keys.map(key => ({ op: "answer", key, reason, by: _iwBy() })));
+    const closedN = (r.results || []).filter(x => x.status === "closed").length;
+    closeDrawer();
+    await _iwAfterWrite(closedN === keys.length ? "Reason saved. Closed: Acumatica already shows the fix." : "Reason saved. Stays open until Acumatica shows the fix.");
+  } catch (err) { showToast(err.message, "warn", "Not saved"); }
 }
-async function _iwClose(key, noFixNeeded) {
-  try { await _iwPost([{ op: "close", key, by: _iwBy(), noFixNeeded: !!noFixNeeded }]); closeDrawer(); await _iwAfterWrite("Closed"); }
+async function _iwClose() {
+  const keys = _iwDrawerKeys().filter(k => { const f = (IW_STATE.flags || []).find(x => x.key === k); return f && f.status !== "closed" && String(f.reason || "").trim(); });
+  if (!keys.length) { showToast("Save a reason first.", "warn"); return; }
+  try { await _iwPost(keys.map(key => ({ op: "close", key, by: _iwBy(), noFixNeeded: true }))); closeDrawer(); await _iwAfterWrite("Closed"); }
   catch (err) { showToast(err.message, "warn", "Not closed"); }
 }
 async function _iwReopen(key) {
@@ -205,7 +350,7 @@ async function _iwReopen(key) {
   catch (err) { showToast(err.message, "warn"); }
 }
 async function _iwRunNow() {
-  try { await _iwPost([{ op: "runNow", by: _iwBy() }]); showToast("Sync started. A first load takes two or three runs; reload in a few minutes.", "ok", "Adjustments & Holds", 8000); }
+  try { await _iwPost([{ op: "runNow", by: _iwBy() }]); showToast("Sync started. Reload in a minute.", "ok", "Adjustments & Holds", 8000); }
   catch (err) { showToast(err.message, "warn", "Sync not started"); }
 }
 async function _iwProbe() {
@@ -218,11 +363,12 @@ async function _iwProbe() {
       <div class="modal-foot"><button class="btn" data-close>Close</button></div>`);
   } catch (err) { showToast("The feed check got no answer in time. The inquiry may be slow to respond; the sync itself waits up to 100 seconds a request, so Sync now can still work.", "warn", "Feed check", 12000); }
 }
+function _iwSetView(v) { IW_STATE.view = v; refresh(); }
 function _iwSetFilter(v) { IW_STATE.filter = v; refresh(); }
-function _iwSetVerdict(v) { IW_STATE.verdict = v || ""; refresh(); }
 function _iwSetSearch(v) { IW_STATE.search = String(v || ""); refresh(); }
+function _iwToggleShort() { IW_STATE.showShort = !IW_STATE.showShort; refresh(); }
 
-/* ---------------- weekly summary ---------------- */
+/* ---------------- by person (last 7 days) ---------------- */
 
 async function _iwLoadSummary() {
   if (IW_STATE.summaryLoading || typeof _supa === "undefined" || !_supa) return;
@@ -254,102 +400,119 @@ async function _iwLoadSummary() {
   if (CURRENT_ROUTE === "inv-watch") refresh();
 }
 function _iwToggleSummary() { IW_STATE.summaryOpen = !IW_STATE.summaryOpen; if (IW_STATE.summaryOpen && !IW_STATE.summary) _iwLoadSummary(); refresh(); }
-function _iwSummaryNumbers(rows) {
-  const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString();
-  const opened = rows.filter(r => String(r.first_seen_at || "") >= weekAgo).length;
-  const closedRows = rows.filter(r => r.status === "closed" && String(r.closed_at || "") >= weekAgo);
-  const stillOpen = rows.filter(r => r.status !== "closed");
-  const avg = stillOpen.length ? Math.round(stillOpen.reduce((s, r) => s + r.daysOpen, 0) / stillOpen.length) : 0;
-  const holdUsd = stillOpen.filter(r => r.type === "HOLD_IN" && !r.fixed_at).reduce((s, r) => s + (Number(r.value) || 0), 0);
-  const repeat = new Map();
-  for (const r of stillOpen) repeat.set(r.pn, (repeat.get(r.pn) || 0) + 1);
-  return { opened, closed: closedRows.length, stillOpen: stillOpen.length, avg, holdUsd, repeats: [...repeat.entries()].filter(e => e[1] > 1).sort((a, b) => b[1] - a[1]).slice(0, 5) };
-}
 function _iwDraftSummary() {
-  const rows = _iwRows(), n = _iwSummaryNumbers(rows), s = IW_STATE.summary || { users: [] };
+  const b = _iwBuild(), s = IW_STATE.summary || { users: [] };
+  const out = b.risks.filter(r => r.level === "out").length, soon = b.risks.filter(r => r.level === "urgent").length;
   const lines = [InvWatch.greeting(new Date()), "", `Inventory adjustments and hold moves, last 7 days.`, "",
-    `Flagged: ${n.opened}. Closed: ${n.closed}. Still open: ${n.stillOpen}, ${n.avg} days old on average. In hold with no fix yet: ${fmtMoney(n.holdUsd)}.`, ""];
+    `${out} part${out === 1 ? "" : "s"} at 0 available with stock in hold, ${soon} more running out this week. ${b.docs.length} document${b.docs.length === 1 ? "" : "s"} still waiting on a reason. ${fmtMoney(b.stuckUsd)} on hand is not in a usable location.`, ""];
   for (const u of s.users) lines.push(`- ${u.user}: ${u.adjIn} adjusted in (${fmtMoney(u.adjInUsd)}), ${u.adjOut} adjusted out (${fmtMoney(u.adjOutUsd)}), ${u.hold} moved to hold (${fmtMoney(u.holdUsd)})${u.lines ? `, ${u.noReason} of ${u.lines} adjustments with no description` : ""}`);
-  if (n.repeats.length) lines.push("", `Parts flagged more than once: ${n.repeats.map(e => `${e[0]} (${e[1]})`).join(", ")}.`);
   lines.push("", "Thank you,");
   _openMailDraft(`Inventory adjustments and hold moves - week ending ${new Date().getMonth() + 1}/${new Date().getDate()}`, lines.join("\n"), { to: [], cc: [] });
 }
 
-/* ---------------- drawer ---------------- */
+/* ---------------- drawers ---------------- */
 
-function _iwVerdictPill(v) {
-  const V = InvWatch.VERDICTS;
-  const cls = v === V.NEVER_THERE ? "crit" : (v === V.SHOULD_BE_HERE || v === V.RECEIVING_ERROR || v === V.USED_NOT_RECORDED) ? "warn" : "";
-  return `<span class="pill ${cls}" style="font-size:9px">${esc(v || "—")}</span>`;
-}
 function _iwWhat(f) {
   if (f.type === "HOLD_IN") return `${fmtNum(f.qty)} moved ${f.from_location ? esc(f.from_location) + " → " : "to "}${esc(f.to_location || f.location || "hold")}`;
+  if (f.type === "STUCK") return `${fmtNum(f.qty)} not in a usable location`;
   return `${fmtNum(f.qty)} adjusted ${f.type === "ADJ_IN" ? "in" : "out"}${f.location ? " at " + esc(f.location) : ""}`;
 }
-function _iwOpen(key) {
-  const f = _iwRows().find(r => r.key === key);
-  if (!f) return;
-  const e = f.evidence || {}, t = e.totals || {};
-  const draft = InvWatch.emailFor(f, {});
-  const act = Array.isArray(f.activity) ? f.activity : [];
-  const closed = f.status === "closed";
+function _iwFlagStatus(f) {
+  return `${esc(f.status)}${f.emailed_at ? ` · asked ${esc(_iwMd(f.emailed_at))}${f.followup_count ? ` (+${f.followup_count})` : ""}` : ""}${f.fixed_at ? ' <span class="pill ok" style="font-size:9px">FIXED</span>' : ""}`;
+}
+function _iwAnswerBlock(flags, emailBody, draftCall, followCall) {
+  const live = flags.filter(f => f.status !== "closed");
+  const reason = (live.find(f => String(f.reason || "").trim()) || {}).reason || "";
+  const asked = live.some(f => f.emailed_at);
+  return `
+    <div class="dr-section">Email to inventory</div>
+    <pre class="tiny" style="white-space:pre-wrap;border:1px solid var(--line,#cbd5e1);border-radius:6px;padding:8px;margin:0;max-height:260px;overflow:auto">${esc(emailBody)}</pre>
+    <div class="row gap-sm" style="margin-top:8px">
+      <button class="btn primary" onclick="${draftCall}">Draft email</button>
+      ${asked && followCall ? `<button class="btn" onclick="${followCall}">Draft follow-up</button>` : ""}
+    </div>
+    <div class="dr-section">Record the answer</div>
+    <textarea class="input" id="iw-reason" rows="3" style="width:100%" placeholder="Why was it moved or adjusted? Paste or type what inventory said.">${esc(reason)}</textarea>
+    <div class="row gap-sm" style="margin-top:8px">
+      <button class="btn primary" onclick="_iwAnswer()">Save reason${live.length > 1 ? ` for all ${live.length}` : ""}</button>
+      ${reason ? `<button class="btn" title="Use when the reason explains it and nothing in Acumatica needs to change" onclick="_iwClose()">Close: explained, no fix needed</button>` : ""}
+    </div>
+    <div class="dim tiny" style="margin-top:6px">Closes by itself once a reason is saved and Acumatica shows the fix.</div>`;
+}
+function _iwOpenPart(pn) {
+  const b = _iwBuild();
+  const p = b.parts.get(pn) || { pn };
+  const r = b.risks.find(x => x.pn === pn);
+  const flags = b.open.filter(f => f.pn === pn);
+  const stuckRow = (IW_STATE.stuck || []).find(x => x.pn === pn);
+  const locs = (typeof DB !== "undefined" && DB && DB.partLocations instanceof Map ? (DB.partLocations.get(pn) || []) : []).filter(l => String(l.location) !== "__warehouse__" && Number(l.qty));
+  const keyFlags = r ? r.flags : flags;
+  IW_STATE.drawer = { type: "part", id: pn, keys: keyFlags.map(f => f.key) };
+  const email = r ? InvWatch.emailForRisk(r, {}) : (flags[0] ? InvWatch.emailFor(flags[0], {}) : null);
+  const draftCall = r ? `_iwDraftRisk('${esc(pn)}')` : (flags[0] ? `_iwDraftFlag('${esc(flags[0].key)}')` : "");
+  const lvl = r ? (r.level === "out" ? "0 available, stock stuck" : r.level === "urgent" ? "5 days of use or less, stock stuck" : "Under lead time, stock stuck") : "Part";
   openDrawer(`
     <div class="drawer-head">
       <div class="title-block">
-        <div class="pre">${esc(f.type === "HOLD_IN" ? "Moved to hold" : f.type === "ADJ_IN" ? "Adjusted in" : "Adjusted out")}</div>
-        <div class="title">${esc(f.pn)}</div>
-        <div class="sub">${esc(f.desc)}</div>
-        <div style="margin-top:6px">${_iwVerdictPill(f.verdict)} ${f.confidence === "low" ? '<span class="pill" style="font-size:9px">low confidence</span>' : ""}</div>
+        <div class="pre">${esc(lvl)}</div>
+        <div class="title">${esc(pn)}</div>
+        <div class="sub">${esc(p.desc || "")}${p.supplier ? " · " + esc(p.supplier) : ""}</div>
       </div>
       <button class="drawer-x" data-close>×</button>
     </div>
     <div class="drawer-body">
-      <div class="dr-section">What happened</div>
-      <div>${_iwWhat(f)} on <span class="mono">${esc(f.ref_nbr)}</span>, ${esc(fmtDate(f.tran_date))}, by ${esc(f.created_by || "unknown")}. ${fmtMoney(f.value)}.</div>
-      <div class="dim tiny">Description on the document: ${f.line_desc ? "“" + esc(f.line_desc) + "”" : "none"} · Count ref: ${esc(f.pi_ref || "none")}</div>
-      <div class="dr-section">The ask</div>
-      <div class="bold">${esc(f.ask || "—")}</div>
-      ${(e.whereToLook || []).length ? `<div class="tiny" style="margin-top:4px">Where to look: ${e.whereToLook.map(l => `<span class="mono">${esc(l)}</span>`).join(", ")}</div>` : ""}
-      <div class="dr-section">Why it says that</div>
-      <ul class="tiny" style="margin:0 0 0 16px;padding:0">${(e.lines || []).map(l => `<li>${esc(l)}</li>`).join("")}</ul>
-      ${(e.notes || []).map(n => `<div class="banner warn tiny" style="margin-top:6px">${esc(n)}</div>`).join("")}
-      <div class="tbl-wrap" style="margin-top:8px"><table class="tbl"><tbody>
-        <tr><td>Received</td><td class="right num">${fmtNum(t.received)}</td><td>Used</td><td class="right num">${fmtNum(t.used)}</td></tr>
-        <tr><td>Most that can exist</td><td class="right num bold">${fmtNum(t.maxPossible)}</td><td>Net adjustments</td><td class="right num ${t.netAdj > 0 ? "text-crit" : ""}">${t.netAdj > 0 ? "+" : ""}${fmtNum(t.netAdj)}</td></tr>
-        <tr><td>Ledger on-hand</td><td class="right num">${fmtNum(t.ledgerOnHand)}</td><td>In hold (ledger)</td><td class="right num">${fmtNum(t.holdBalance)}</td></tr>
-        <tr><td>Planner available</td><td class="right num">${f.onHandAvail == null ? "—" : fmtNum(f.onHandAvail)}</td><td>Days of cover</td><td class="right num">${f.days == null ? "—" : fmtNum(f.days, 1)}</td></tr>
+      <div class="dr-section">Where the line stands</div>
+      <div class="tbl-wrap"><table class="tbl"><tbody>
+        <tr><td>Available</td><td class="right num bold">${p.onHand == null ? "—" : fmtNum(p.onHand)}</td><td>Use per workday</td><td class="right num">${p.daily == null ? "—" : fmtNum(p.daily, 2)}</td></tr>
+        <tr><td>Days of use left</td><td class="right num ${r && r.rank <= 1 ? "text-crit bold" : ""}">${r ? esc(_iwCoverText(r)) : "—"}</td><td>Lead time</td><td class="right num">${p.ltWeeks == null ? "—" : fmtNum(p.ltWeeks, 1) + " wk"}</td></tr>
+        <tr><td>Next PO</td><td class="right">${r ? _iwPoText(r.nextPo) : "—"}</td><td>All open POs</td><td class="right num">${r && r.nextPo ? fmtNum(r.nextPo.total) : "0"}</td></tr>
+        <tr><td>On hand in the warehouse</td><td class="right num">${stuckRow ? fmtNum(stuckRow.physical) : "—"}</td><td>In usable locations</td><td class="right num">${stuckRow ? fmtNum(stuckRow.usable) : "—"}</td></tr>
+        <tr><td>Not usable (hold etc.)</td><td class="right num ${stuckRow ? "text-warn bold" : ""}">${stuckRow ? fmtNum(stuckRow.stuck) : "0"}</td><td>Days of use if it were usable</td><td class="right num">${r ? fmtNum(r.coverIfReleased, 1) + " d" : "—"}</td></tr>
       </tbody></table></div>
-      <div class="dr-section">Status</div>
-      <div class="tiny">${esc(f.status.toUpperCase())}${f.emailed_at ? ` · emailed ${esc(fmtDate(f.emailed_at))}${f.followup_count ? ` (${f.followup_count} follow-up${f.followup_count === 1 ? "" : "s"})` : ""}` : ""}${f.fixed_at ? ` · <span class="text-ok">Acumatica shows the fix: ${esc(f.fixed_how || "")}</span>` : ` · <span class="text-warn">no fix in Acumatica yet</span>`}${f.closed_at ? ` · closed ${esc(fmtDate(f.closed_at))} (${esc(f.closed_how || "")})` : ""}</div>
-      ${f.reason ? `<div style="margin-top:4px"><span class="dim tiny">Reason given${f.answered_by ? " (logged by " + esc(f.answered_by) + ")" : ""}:</span> ${esc(f.reason)}</div>` : ""}
-      ${act.length ? `<div class="dr-section">Activity since</div><div class="tbl-wrap"><table class="tbl"><thead><tr><th>Date</th><th>Doc</th><th>What</th><th class="right">Qty</th><th>Where</th><th>Who</th></tr></thead><tbody>${act.map(a => `<tr><td class="dim tiny">${esc(a.date)}</td><td class="mono tiny">${esc(a.ref_nbr)}</td><td class="tiny">${esc(a.kind)}${a.pi_ref ? " · count " + esc(a.pi_ref) : ""}</td><td class="right num">${a.qty > 0 ? "+" : ""}${fmtNum(a.qty)}</td><td class="mono tiny">${esc(a.location)}${a.to_location ? " → " + esc(a.to_location) : ""}</td><td class="tiny">${esc(a.created_by)}</td></tr>`).join("")}</tbody></table></div>` : ""}
-      ${closed ? `<div class="row gap-sm" style="margin-top:12px"><button class="btn" onclick="_iwReopen('${esc(f.key)}')">Reopen</button></div>` : `
-      <div class="dr-section">Email to inventory</div>
-      <pre class="tiny" style="white-space:pre-wrap;border:1px solid var(--line,#cbd5e1);border-radius:6px;padding:8px;margin:0">${esc(draft.body)}</pre>
-      <div class="row gap-sm" style="margin-top:8px">
-        <button class="btn primary" onclick="_iwDraft('${esc(f.key)}')">Draft email</button>
-        ${f.emailed_at ? `<button class="btn" onclick="_iwDraft('${esc(f.key)}', true)">Draft follow-up</button>` : ""}
-      </div>
-      <div class="dr-section">Record the answer</div>
-      <textarea class="input" id="iw-reason" rows="3" style="width:100%" placeholder="Why was it moved or adjusted? Paste or type what inventory said.">${esc(f.reason || "")}</textarea>
-      <div class="row gap-sm" style="margin-top:8px">
-        <button class="btn primary" onclick="_iwAnswer('${esc(f.key)}')">Save reason</button>
-        ${f.reason ? `<button class="btn" title="Use when the reason explains it and nothing in Acumatica needs to change" onclick="_iwClose('${esc(f.key)}', true)">Close: explained, no fix needed</button>` : ""}
-      </div>
-      <div class="dim tiny" style="margin-top:6px">Closes by itself once a reason is saved and Acumatica shows the fix.</div>`}
+      ${stuckRow ? `<div class="dim tiny" style="margin-top:4px">Hold ledger: ${fmtNum(stuckRow.hold_ledger)}${stuckRow.last_in_ref ? ` · last moved to hold ${esc(_iwMd(stuckRow.last_in_date))} on <span class="mono">${esc(stuckRow.last_in_ref)}</span> by ${esc(stuckRow.last_in_by || "unknown")}` : " · no move into hold on record since the history starts"}</div>` : ""}
+      ${locs.length ? `<div class="tiny" style="margin-top:6px">Usable locations: ${locs.map(l => `<span class="mono">${esc(l.location)}</span> ${fmtNum(l.qty)}`).join(" · ")}</div>` : ""}
+      ${flags.length ? `<div class="dr-section">Open on this part</div><div class="tbl-wrap"><table class="tbl"><thead><tr><th>Date</th><th>Doc</th><th>What</th><th>Who</th><th>Status</th></tr></thead><tbody>${flags.map(f => `<tr><td class="dim tiny">${esc(_iwMd(f.tran_date))}</td><td class="mono tiny">${esc(f.ref_nbr || "—")}</td><td class="tiny">${_iwWhat(f)}</td><td class="tiny">${esc(f.created_by || "")}</td><td class="tiny">${_iwFlagStatus(f)}${f.reason ? `<div class="dim">${esc(f.reason)}</div>` : ""}</td></tr>`).join("")}</tbody></table></div>` : ""}
+      ${email ? _iwAnswerBlock(keyFlags, email.body, draftCall, draftCall) : `<div class="dim tiny" style="margin-top:10px">Nothing open on this part.</div>`}
       <div class="dr-section">Ledger (last 60 lines)</div>
       <div id="iw-ledger" class="dim tiny">Loading…</div>
     </div>`, { wide: true });
-  _iwLoadLedger(f);
+  _iwLoadLedger(pn, flags.map(f => f.ref_nbr));
 }
-async function _iwLoadLedger(f) {
+function _iwOpenDoc(id) {
+  const b = _iwBuild();
+  const d = b.docs.find(x => x.id === id);
+  if (!d) return;
+  const live = d.flags.filter(f => f.status !== "closed");
+  IW_STATE.drawer = { type: "doc", id, keys: live.map(f => f.key) };
+  const email = InvWatch.emailForDoc(d, { flags: live });
+  const cov = (pn) => { const p = b.parts.get(pn); const dd = p ? Number(p.daily) : 0; return (p && dd > 0) ? Math.max(0, Number(p.onHand) || 0) / dd : null; };
+  const rows = d.flags.slice().sort((a, c) => ((cov(a.pn) == null ? 1e9 : cov(a.pn)) - (cov(c.pn) == null ? 1e9 : cov(c.pn))) || ((Number(c.value) || 0) - (Number(a.value) || 0)));
+  openDrawer(`
+    <div class="drawer-head">
+      <div class="title-block">
+        <div class="pre">${d.kind === "hold" ? "Moved to hold" : "Adjustment"} · ${esc(_iwMd(d.tran_date))} · ${esc(d.created_by || "unknown")}</div>
+        <div class="title">${esc(d.ref_nbr)}</div>
+        <div class="sub">${d.parts} part${d.parts === 1 ? "" : "s"} · ${fmtNum(d.pieces)} pieces · ${fmtMoney(d.value)}</div>
+      </div>
+      <button class="drawer-x" data-close>×</button>
+    </div>
+    <div class="drawer-body">
+      <div class="dr-section">Parts on this document</div>
+      <div class="tbl-wrap"><table class="tbl"><thead><tr><th>Part</th><th>What</th><th class="right">$</th><th class="right" title="Available ÷ use per workday">Cover (d)</th><th>Status</th></tr></thead><tbody>
+        ${rows.map(f => { const c = cov(f.pn); const p = b.parts.get(f.pn) || {}; return `<tr style="cursor:pointer" onclick="_iwOpenPart('${esc(f.pn)}')"><td class="mono">${esc(f.pn)}<div class="dim tiny" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.desc || "")}</div></td><td class="tiny">${_iwWhat(f)}</td><td class="right num">${fmtMoney(f.value)}</td><td class="right num ${c != null && c <= 5 ? "text-crit bold" : ""}">${c == null ? "—" : fmtNum(c, 1)}</td><td class="tiny">${_iwFlagStatus(f)}${f.reason ? `<div class="dim">${esc(f.reason)}</div>` : ""}</td></tr>`; }).join("")}
+      </tbody></table></div>
+      ${_iwAnswerBlock(live, email.body, `_iwDraftDoc('${esc(id)}')`, `_iwDraftDoc('${esc(id)}', true)`)}
+    </div>`, { wide: true });
+}
+async function _iwLoadLedger(pn, refs) {
   const el = () => document.getElementById("iw-ledger");
   if (typeof _supa === "undefined" || !_supa) { if (el()) el().textContent = "Not connected."; return; }
   try {
-    const { data, error } = await _supa.from("inv_transactions").select("ref_nbr, tran_date, kind, qty, direction, location, to_location, created_by, reason_code, pi_ref, po_receipt, released").eq("pn", f.pn).order("tran_date", { ascending: false }).order("id", { ascending: false }).limit(60);
+    const { data, error } = await _supa.from("inv_transactions").select("ref_nbr, tran_date, kind, qty, direction, location, to_location, created_by, reason_code, pi_ref, po_receipt, released").eq("pn", pn).order("tran_date", { ascending: false }).order("id", { ascending: false }).limit(60);
     if (error) throw error;
     if (!el()) return;
-    const rows = (data || []).map(l => `<tr class="${l.ref_nbr === f.ref_nbr ? "iw-hit" : ""}"><td class="dim tiny">${esc(l.tran_date)}</td><td class="mono tiny">${esc(l.ref_nbr)}</td><td class="tiny">${esc(l.kind)}${l.released === false ? " (unreleased)" : ""}</td><td class="right num">${Number(l.direction) > 0 ? "+" : "−"}${fmtNum(l.qty)}</td><td class="mono tiny">${esc(l.location || "")}${l.to_location ? " → " + esc(l.to_location) : ""}</td><td class="tiny">${esc(l.created_by || "")}</td><td class="tiny dim">${esc(l.po_receipt || l.pi_ref || l.reason_code || "")}</td></tr>`).join("");
+    const hit = new Set(refs || []);
+    const rows = (data || []).map(l => `<tr class="${hit.has(l.ref_nbr) ? "iw-hit" : ""}"><td class="dim tiny">${esc(l.tran_date)}</td><td class="mono tiny">${esc(l.ref_nbr)}</td><td class="tiny">${esc(l.kind)}${l.released === false ? " (unreleased)" : ""}</td><td class="right num">${Number(l.direction) > 0 ? "+" : "−"}${fmtNum(l.qty)}</td><td class="mono tiny">${esc(l.location || "")}${l.to_location ? " → " + esc(l.to_location) : ""}</td><td class="tiny">${esc(l.created_by || "")}</td><td class="tiny dim">${esc(l.po_receipt || l.pi_ref || l.reason_code || "")}</td></tr>`).join("");
     el().innerHTML = rows ? `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Date</th><th>Doc</th><th>Kind</th><th class="right">Qty</th><th>Location</th><th>Who</th><th>Ref / reason</th></tr></thead><tbody>${rows}</tbody></table></div>` : "No lines synced for this part yet.";
   } catch (e) { if (el()) el().textContent = "Ledger fetch failed: " + ((e && e.message) || e); }
 }
@@ -364,7 +527,8 @@ function _iwSyncLine() {
   const stale = mins == null || mins > 45;
   const err = hb && /^ERROR /.test(String(hb.note || ""));
   const progress = !s.backfillDone ? ` · first load in progress${s.backfillNext ? " (through " + esc(s.backfillNext) + ")" : ""}` : "";
-  return `<span class="${stale || err ? "text-warn bold" : "dim"}">Last sync ${mins == null ? "never" : mins < 90 ? mins + " min ago" : Math.round(mins / 60) + " h ago"}${progress}${hb && hb.note ? " · " + esc(String(hb.note).slice(0, 160)) : ""}</span>`;
+  const since = s.flagSince ? ` · documents since ${esc(_iwMd(s.flagSince))}` : "";
+  return `<span class="${stale || err ? "text-warn bold" : "dim"}">Acumatica read ${mins == null ? "never" : mins < 90 ? mins + " min ago" : Math.round(mins / 60) + " h ago"}${progress}${err ? " · " + esc(String(hb.note).slice(0, 160)) : ""}${since} · this page refreshes itself every 5 minutes</span>`;
 }
 function _iwSetupHtml() {
   return `<div class="banner warn" style="margin:10px 0">
@@ -372,52 +536,114 @@ function _iwSetupHtml() {
     <div class="tiny" style="margin-top:4px">${IW_STATE.setupMissing ? "The watch tables are not in the database yet." : esc(IW_STATE.error || "")}
     Run <span class="mono">sql/inv-watch.sql</span> in the Supabase SQL editor, press <strong>Check Acumatica feed</strong> to confirm the field names, then <strong>Sync now</strong>.</div></div>`;
 }
+function _iwPill(s) { return `<span class="pill ${s.cls}" style="font-size:9px;white-space:nowrap">${esc(s.label)}</span>`; }
+function _iwRiskRows(list) {
+  return list.map(r => `
+    <tr class="${r.level === "out" ? "iw-out" : r.level === "urgent" ? "iw-due" : ""}" style="cursor:pointer" onclick="_iwOpenPart('${esc(r.pn)}')">
+      <td class="mono">${esc(r.pn)}<div class="dim tiny" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.desc)}">${esc(r.desc)}</div></td>
+      <td class="right num ${r.avail <= 0 ? "text-crit bold" : ""}">${fmtNum(r.avail)}</td>
+      <td class="right num">${fmtNum(r.daily, 1)}</td>
+      <td class="right num ${r.rank <= 1 ? "text-crit bold" : "text-warn"}">${esc(_iwCoverText(r))}</td>
+      <td class="right tiny">${_iwPoText(r.nextPo)}</td>
+      <td class="right num">${r.leadDays ? fmtNum(r.leadDays / 5, 1) + " wk" : "—"}</td>
+      <td class="right num bold">${fmtNum(r.stuck)}<div class="dim tiny">${fmtMoney(r.value)}</div></td>
+      <td class="right num text-ok">${fmtNum(r.coverIfReleased, 1)} d</td>
+      <td class="tiny">${r.inHold ? `in hold${r.lastRef ? ` since ${esc(_iwMd(r.lastDate))}<div class="dim"><span class="mono">${esc(r.lastRef)}</span> · ${esc(r.createdBy || "unknown")}</div>` : ""}` : `not in a usable location${r.lastRef ? `<div class="dim">last hold move ${esc(_iwMd(r.lastDate))} <span class="mono">${esc(r.lastRef)}</span></div>` : ""}`}</td>
+      <td>${_iwPill(r.standing)}</td>
+      <td style="white-space:nowrap"><button class="btn xs" onclick="event.stopPropagation();_iwDraftRisk('${esc(r.pn)}')">${r.standing.sent ? "Draft follow-up" : "Draft email"}</button></td>
+    </tr>`).join("");
+}
 function renderInvWatch() {
   const main = document.getElementById("main");
   if (!main) return;
   if (IW_STATE.flags === null && !IW_STATE.loading) _iwRouteEnter();
   const ready = IW_STATE.flags !== null && !IW_STATE.loading;
-  const rows = ready ? _iwRows() : [];
-  const visible = ready ? _iwVisible(rows) : [];
-  const cnt = (s) => rows.filter(r => r.status === s).length;
-  const fu = rows.filter(r => r.followUpDue).length;
-  const openRows = rows.filter(r => r.status !== "closed");
-  const holdUsd = openRows.filter(r => r.type === "HOLD_IN" && !r.fixed_at).reduce((s, r) => s + (Number(r.value) || 0), 0);
-  const oldest = openRows.reduce((m, r) => Math.max(m, r.daysOpen), 0);
-  const c = _iwContacts(), cfg = _iwCfg();
-  const verdicts = [...new Set(rows.map(r => r.verdict).filter(Boolean))].sort();
-  const chip = (id, label, n) => `<button class="btn sm ${IW_STATE.filter === id ? "primary" : "ghost"}" onclick="_iwSetFilter('${id}')">${label}${n == null ? "" : ` (${n})`}</button>`;
-  const body = visible.map(r => `
-    <tr class="${r.followUpDue ? "iw-due" : ""}" style="cursor:pointer" onclick="_iwOpen('${esc(r.key)}')">
-      <td class="mono">${esc(r.pn)}<div class="dim tiny" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.desc)}">${esc(r.desc)}</div></td>
-      <td>${_iwWhat(r)} <span class="dim tiny">· ${fmtMoney(r.value)}</span><div class="dim tiny"><span class="mono">${esc(r.ref_nbr)}</span> · ${esc(fmtDate(r.tran_date))} · ${esc(r.created_by || "unknown")}</div></td>
-      <td>${_iwVerdictPill(r.verdict)}${r.confidence === "low" ? ' <span class="dim tiny">low confidence</span>' : ""}<div class="tiny" style="margin-top:3px;max-width:340px">${esc(r.ask || "")}</div></td>
-      <td class="right num ${r.days != null && r.days <= 5 ? "text-crit bold" : ""}">${r.days == null ? "—" : fmtNum(r.days, 1)}</td>
-      <td class="tiny" style="white-space:nowrap">${esc(r.status)}${r.followUpDue ? ' <span class="pill crit" style="font-size:9px">FOLLOW UP</span>' : ""}${r.fixed_at ? ' <span class="pill ok" style="font-size:9px">FIXED</span>' : ""}${r.reason ? ' <span class="pill" style="font-size:9px">REASON</span>' : ""}</td>
-      <td class="right num ${r.daysOpen > 7 && r.status !== "closed" ? "text-warn" : ""}">${fmtNum(r.daysOpen)}</td>
-      <td style="white-space:nowrap">${r.status === "closed" ? "" : `<button class="btn xs" onclick="event.stopPropagation();_iwDraft('${esc(r.key)}'${r.followUpDue ? ", true" : ""})">${r.followUpDue ? "Draft follow-up" : "Draft email"}</button>`}</td>
-    </tr>`).join("");
-  const sm = IW_STATE.summary, n = ready ? _iwSummaryNumbers(rows) : null;
+  const b = ready ? _iwBuild() : { risks: [], adjIn: [], docs: [], closed: [], open: [], stuckUsd: 0, stuckParts: 0 };
+  const c = _iwContacts();
+  const now = b.risks.filter(r => r.rank <= 1 && _iwMatches(`${r.pn} ${r.desc} ${r.lastRef} ${r.createdBy}`));
+  const short = b.risks.filter(r => r.rank === 2 && _iwMatches(`${r.pn} ${r.desc} ${r.lastRef} ${r.createdBy}`));
+  const nOut = b.risks.filter(r => r.level === "out").length, nSoon = b.risks.filter(r => r.level === "urgent").length, nShort = b.risks.filter(r => r.level === "short").length;
+  const docsVisible = b.docs.filter(_iwDocVisible);
+  const noReasonDocs = b.docs.filter(d => d.noReason > 0).length;
+  const adjVisible = b.adjIn.filter(f => _iwMatches(`${f.pn} ${f.desc} ${f.ref_nbr} ${f.created_by} ${f.location}`));
+  const thinAdj = b.adjIn.filter(f => f.thin).length;
+  const dg = IW_STATE.digest;
+  const tab = (id, label, n, hot) => `<button class="btn sm ${IW_STATE.view === id ? "primary" : "ghost"}" onclick="_iwSetView('${id}')">${label}${n == null ? "" : ` <span class="${hot && n ? "text-crit bold" : ""}">(${n})</span>`}</button>`;
+  const chip = (id, label, n) => `<button class="btn xs ${IW_STATE.filter === id ? "primary" : "ghost"}" onclick="_iwSetFilter('${id}')">${label}${n == null ? "" : ` (${n})`}</button>`;
+  const riskHead = `<thead><tr><th>Part</th><th class="right">Available</th><th class="right" title="Use per workday">Use / day</th><th class="right" title="Available ÷ use per workday. Open POs are not counted: see the next column.">Days left</th><th class="right" title="The next open PO line for this part">Next PO</th><th class="right">Lead time</th><th class="right" title="On hand in the warehouse but in no usable location">Stuck</th><th class="right" title="Days of use if the stuck stock were usable">If released</th><th>Where it is</th><th>Asked</th><th></th></tr></thead>`;
+
+  let body = "";
+  if (ready && IW_STATE.view === "risk") {
+    body = `
+      ${IW_STATE.stuckError ? `<div class="banner warn tiny" style="margin:8px 0">Stuck stock could not be read: ${esc(IW_STATE.stuckError)}</div>` : ""}
+      ${now.length === 0 ? `<div class="empty"><div class="empty-title muted">Nothing the line needs is stuck</div><div class="empty-msg">No part is at zero, or within 5 days of it, with stock sitting in hold.</div></div>`
+        : `<div class="tbl-wrap"><table class="tbl iw-table">${riskHead}<tbody>${_iwRiskRows(now)}</tbody></table></div>`}
+      <div class="dr-section" style="margin-top:16px;cursor:pointer" onclick="_iwToggleShort()">${IW_STATE.showShort ? "▾" : "▸"} Under lead time with stock stuck (${short.length})</div>
+      ${IW_STATE.showShort ? (short.length ? `<div class="dim tiny" style="margin:2px 0 6px">Less on the shelf than a new order takes to arrive. Unless a PO is already on the way, the stuck stock is what covers them.</div><div class="tbl-wrap"><table class="tbl iw-table">${riskHead}<tbody>${_iwRiskRows(short)}</tbody></table></div>` : `<div class="dim tiny">None.</div>`) : ""}
+      <div class="dim tiny" style="margin-top:8px">Stuck = on hand in the warehouse minus what is in usable locations, from the inventory sync. Days left = available ÷ use per workday, before any open PO. This page never writes on-hand.</div>`;
+  } else if (ready && IW_STATE.view === "adjin") {
+    body = adjVisible.length === 0 ? `<div class="empty"><div class="empty-title muted">Nothing here</div><div class="empty-msg">No adjust-in is waiting on a count.</div></div>` : `
+      <div class="dim tiny" style="margin:2px 0 6px">The planner is counting on these pieces. If they are not really there, the part runs out sooner than it shows. A count settles it.</div>
+      <div class="tbl-wrap"><table class="tbl iw-table"><thead><tr><th>Part</th><th>Adjusted in</th><th class="right">Available</th><th class="right" title="Workdays of cover as the planner sees it">Cover now (d)</th><th class="right" title="Workdays of cover if the adjusted-in pieces are not there">If not real (d)</th><th class="right">Lead time</th><th>Asked</th><th></th></tr></thead><tbody>
+      ${adjVisible.map(f => `<tr class="${f.thin ? "iw-due" : ""}" style="cursor:pointer" onclick="_iwOpenPart('${esc(f.pn)}')">
+        <td class="mono">${esc(f.pn)}<div class="dim tiny" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(f.desc)}</div></td>
+        <td>${_iwWhat(f)} <span class="dim tiny">· ${fmtMoney(f.value)}</span><div class="dim tiny"><span class="mono">${esc(f.ref_nbr)}</span> · ${esc(_iwMd(f.tran_date))} · ${esc(f.created_by || "unknown")}</div></td>
+        <td class="right num">${f.avail == null ? "—" : fmtNum(f.avail)}</td>
+        <td class="right num">${f.cover == null ? "—" : fmtNum(f.cover, 1)}</td>
+        <td class="right num ${f.thin ? "text-crit bold" : ""}">${f.without == null ? "—" : fmtNum(f.without, 1)}</td>
+        <td class="right num">${f.lead ? fmtNum(f.lead / 5, 1) + " wk" : "—"}</td>
+        <td>${_iwPill(_iwStanding([f], b.today, b.cfg))}</td>
+        <td style="white-space:nowrap"><button class="btn xs" onclick="event.stopPropagation();_iwDraftFlag('${esc(f.key)}'${f.emailed_at ? ", true" : ""})">${f.emailed_at ? "Draft follow-up" : "Ask for a count"}</button></td>
+      </tr>`).join("")}</tbody></table></div>`;
+  } else if (ready && IW_STATE.view === "docs") {
+    const sm = IW_STATE.summary;
+    body = `
+      <div class="iw-bar" style="margin-top:0">${chip("open", "All open", b.docs.length)}${chip("notsent", "Not asked", b.docs.filter(d => d.notEmailed).length)}${chip("followup", "No answer", b.docs.filter(d => d.standing.followUp).length)}${chip("answered", "Reason in", b.docs.filter(d => d.standing.reasons > 0).length)}</div>
+      ${docsVisible.length === 0 ? `<div class="empty"><div class="empty-title muted">Nothing here</div><div class="empty-msg">${b.docs.length === 0 ? "No open documents." : "No documents match."}</div></div>` : `
+      <div class="tbl-wrap"><table class="tbl iw-table"><thead><tr><th>Document</th><th>What</th><th class="right">$</th><th class="right" title="Fewest workdays of cover among its parts">Tightest part (d)</th><th>Asked</th><th class="right">Open (d)</th><th></th></tr></thead><tbody>
+      ${docsVisible.map(d => `<tr class="${d.standing.followUp ? "iw-due" : ""}" style="cursor:pointer" onclick="_iwOpenDoc('${esc(d.id)}')">
+        <td class="mono">${esc(d.ref_nbr)}<div class="dim tiny">${esc(_iwMd(d.tran_date))} · ${esc(d.created_by || "unknown")}</div></td>
+        <td>${d.kind === "hold" ? `${d.parts} part${d.parts === 1 ? "" : "s"} moved to ${esc(d.to || "hold")}` : `${d.parts} part${d.parts === 1 ? "" : "s"} adjusted`} <span class="dim tiny">· ${fmtNum(d.pieces)} pcs</span><div class="dim tiny" style="max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${d.flags.slice(0, 6).map(f => esc(f.pn)).join(", ")}${d.parts > 6 ? ` +${d.parts - 6}` : ""}</div></td>
+        <td class="right num">${fmtMoney(d.value)}</td>
+        <td class="right num ${d.minCover != null && d.minCover <= 5 ? "text-crit bold" : ""}">${d.minCover == null ? "—" : fmtNum(d.minCover, 1)}</td>
+        <td>${_iwPill(d.standing)}${d.notFixed < d.open ? ` <span class="dim tiny">${d.open - d.notFixed} of ${d.open} fixed</span>` : ""}</td>
+        <td class="right num ${d.daysOpen > 7 ? "text-warn" : ""}">${fmtNum(d.daysOpen)}</td>
+        <td style="white-space:nowrap"><button class="btn xs" onclick="event.stopPropagation();_iwDraftDoc('${esc(d.id)}'${d.standing.sent ? ", true" : ""})">${d.standing.sent ? "Draft follow-up" : "Draft email"}</button></td>
+      </tr>`).join("")}</tbody></table></div>`}
+      <div class="dr-section" style="margin-top:18px;cursor:pointer" onclick="_iwToggleSummary()">${IW_STATE.summaryOpen ? "▾" : "▸"} Last 7 days by person</div>
+      ${!IW_STATE.summaryOpen ? "" : (!sm ? `<div class="dim tiny">Loading…</div>` : sm.error ? `<div class="dim tiny">Could not load: ${esc(sm.error)}</div>` : `
+        ${sm.users.length === 0 ? `<div class="dim tiny">No adjustments or hold moves since ${esc(sm.since)}.</div>` : `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Who</th><th class="right">Adj in</th><th class="right">$ in</th><th class="right">Adj out</th><th class="right">$ out</th><th class="right">To hold</th><th class="right">$ hold</th><th class="right" title="Adjustments with no description on the document">No description</th></tr></thead><tbody>
+          ${sm.users.map(u => `<tr><td>${esc(u.user)}</td><td class="right num">${u.adjIn}</td><td class="right num">${fmtMoney(u.adjInUsd)}</td><td class="right num">${u.adjOut}</td><td class="right num">${fmtMoney(u.adjOutUsd)}</td><td class="right num">${u.hold}</td><td class="right num">${fmtMoney(u.holdUsd)}</td><td class="right num ${u.noReason ? "text-warn" : ""}">${u.lines ? `${u.noReason} of ${u.lines}` : "—"}</td></tr>`).join("")}
+        </tbody></table></div>`}
+        <div class="row gap-sm" style="margin-top:8px"><button class="btn" onclick="_iwDraftSummary()">Draft weekly summary</button></div>`)}`;
+  } else if (ready) {
+    const cl = b.closed.filter(f => _iwMatches(`${f.pn} ${f.ref_nbr} ${f.created_by} ${f.reason}`));
+    body = cl.length === 0 ? `<div class="empty"><div class="empty-title muted">Nothing closed in the last 30 days</div></div>` : `
+      <div class="tbl-wrap"><table class="tbl iw-table"><thead><tr><th>Part</th><th>What</th><th>Reason</th><th>Closed</th><th></th></tr></thead><tbody>
+      ${cl.map(f => `<tr><td class="mono">${esc(f.pn)}</td><td>${_iwWhat(f)}<div class="dim tiny"><span class="mono">${esc(f.ref_nbr || "")}</span> · ${esc(_iwMd(f.tran_date))} · ${esc(f.created_by || "")}</div></td><td class="tiny" style="max-width:380px">${esc(f.reason || "")}</td><td class="tiny">${esc(_iwMd(f.closed_at))} · ${esc(f.closed_how || "")}</td><td><button class="btn xs" onclick="_iwReopen('${esc(f.key)}')">Reopen</button></td></tr>`).join("")}
+      </tbody></table></div>`;
+  }
 
   main.innerHTML = `
     <style>
       .iw-strip { display:flex; gap:12px; flex-wrap:wrap; margin:10px 0; }
-      .iw-stat { flex:1 1 140px; min-width:140px; padding:8px 12px; border:1px solid var(--line,#cbd5e1); border-radius:6px; }
+      .iw-stat { flex:1 1 150px; min-width:150px; padding:8px 12px; border:1px solid var(--line,#cbd5e1); border-radius:6px; cursor:pointer; }
       .iw-stat-label { font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--dim,#64748b); }
-      .iw-stat-value { font-size:18px; font-weight:700; }
+      .iw-stat-value { font-size:20px; font-weight:700; }
       .iw-bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:10px 0 8px; }
       .iw-table td { vertical-align:top; }
-      tr.iw-due td:first-child { box-shadow: inset 3px 0 0 var(--crit,#dc2626); }
+      tr.iw-out td:first-child { box-shadow: inset 4px 0 0 var(--crit,#dc2626); }
+      tr.iw-due td:first-child { box-shadow: inset 3px 0 0 var(--warn,#d97706); }
       tr.iw-hit td { background: color-mix(in srgb, var(--warn,#d97706) 14%, transparent); }
     </style>
     <div class="page" data-page="inv-watch">
       <div class="page-head">
         <div>
           <div class="page-title">Adjustments &amp; Holds</div>
-          <div class="page-sub">Every adjustment and every move into hold, already looked into. A flag stays open until inventory says why <strong>and</strong> Acumatica shows the fix.</div>
+          <div class="page-sub">Parts the line needs that are sitting in hold, and every adjustment and hold move since the list started. Nothing closes until inventory says why <strong>and</strong> Acumatica shows the fix.</div>
         </div>
         <div class="page-actions">
-          <button class="btn primary" onclick="_iwDraftList()" title="One email with up to 10 open flags, most urgent first">Draft today's list</button>
+          <button class="btn primary" onclick="_iwDraftDigest()" title="The same email the daily send uses: parts the line needs first, then documents">Draft today's email${dg && dg.count ? ` (${dg.count})` : ""}</button>
           <button class="btn" onclick="_iwReload()">Reload</button>
           <button class="btn" onclick="_iwRunNow()">Sync now</button>
           <button class="btn ghost" onclick="_iwProbe()">Check Acumatica feed</button>
@@ -426,39 +652,30 @@ function renderInvWatch() {
       </div>
       <div class="tiny" style="margin:2px 0 6px">${_iwSyncLine()}</div>
       ${IW_STATE.error ? _iwSetupHtml() : ""}
-      ${!ready ? `<div class="empty tiny muted">Loading flags…</div>` : `
+      ${!ready ? `<div class="empty tiny muted">Loading…</div>` : `
       <div class="iw-strip">
-        <div class="iw-stat"><div class="iw-stat-label">Open</div><div class="iw-stat-value">${openRows.length}</div><div class="dim tiny">${cnt("open")} not emailed yet</div></div>
-        <div class="iw-stat"><div class="iw-stat-label">Follow up due</div><div class="iw-stat-value ${fu ? "text-crit" : ""}">${fu}</div><div class="dim tiny">no answer in 3 workdays</div></div>
-        <div class="iw-stat"><div class="iw-stat-label">In hold, no fix</div><div class="iw-stat-value">${fmtMoney(holdUsd)}</div><div class="dim tiny">from open hold flags</div></div>
-        <div class="iw-stat"><div class="iw-stat-label">Oldest open</div><div class="iw-stat-value ${oldest > 14 ? "text-warn" : ""}">${oldest}d</div><div class="dim tiny">${n.closed} closed in the last 7 days</div></div>
+        <div class="iw-stat" onclick="_iwSetView('risk')"><div class="iw-stat-label">Out, with stock stuck</div><div class="iw-stat-value ${nOut ? "text-crit" : ""}">${nOut}</div><div class="dim tiny">0 available, pieces in hold</div></div>
+        <div class="iw-stat" onclick="_iwSetView('risk')"><div class="iw-stat-label">5 days or less</div><div class="iw-stat-value ${nSoon ? "text-crit" : ""}">${nSoon}</div><div class="dim tiny">of use left, with stock stuck</div></div>
+        <div class="iw-stat" onclick="IW_STATE.showShort=true;_iwSetView('risk')"><div class="iw-stat-label">Under lead time</div><div class="iw-stat-value ${nShort ? "text-warn" : ""}">${nShort}</div><div class="dim tiny">less on hand than a reorder takes</div></div>
+        <div class="iw-stat" onclick="_iwSetView('adjin')"><div class="iw-stat-label">Adjusted in, not counted</div><div class="iw-stat-value ${thinAdj ? "text-warn" : ""}">${b.adjIn.length}</div><div class="dim tiny">${thinAdj} would leave the part thin</div></div>
+        <div class="iw-stat" onclick="_iwSetView('docs')"><div class="iw-stat-label">Waiting on a reason</div><div class="iw-stat-value">${noReasonDocs}</div><div class="dim tiny">documents · ${fmtMoney(b.stuckUsd)} stuck in ${b.stuckParts} parts</div></div>
       </div>
       <div class="iw-bar">
-        ${chip("open", "Open", cnt("open"))}${chip("emailed", "Emailed", cnt("emailed"))}${chip("answered", "Answered", cnt("answered"))}${chip("followup", "Follow up", fu)}${chip("closed", "Closed 30d", cnt("closed"))}${chip("all", "All", rows.length)}
-        <select class="input" onchange="_iwSetVerdict(this.value)" style="max-width:190px"><option value="">Every verdict</option>${verdicts.map(v => `<option value="${esc(v)}" ${IW_STATE.verdict === v ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
+        ${tab("risk", "Line at risk", nOut + nSoon, true)}${tab("adjin", "Adjusted in, not counted", b.adjIn.length)}${tab("docs", "Documents", b.docs.length)}${tab("closed", "Closed 30d", b.closed.length)}
         <input class="input" placeholder="Part, doc, user, location" value="${esc(IW_STATE.search)}" onchange="_iwSetSearch(this.value)" style="max-width:220px">
         <span class="flex-1"></span>
         <span class="muted tiny">Send to</span><input class="input" style="width:230px" placeholder="inventory@…" value="${esc(c.to.join(", "))}" onchange="_iwSetContacts('to', this.value)">
         <span class="muted tiny">CC</span><input class="input" style="width:170px" value="${esc(c.cc.join(", "))}" onchange="_iwSetContacts('cc', this.value)">
       </div>
-      ${visible.length === 0
-        ? `<div class="empty"><div class="empty-title muted">Nothing here</div><div class="empty-msg">${rows.length === 0 ? "No flags yet. Flags appear after the first sync finishes." : "No flags match this filter."}</div></div>`
-        : `<div class="tbl-wrap"><table class="tbl iw-table"><thead><tr>
-            <th>Part</th><th>What happened</th><th>Verdict and ask</th><th class="right" title="Planner available ÷ daily use">Cover (days)</th><th>Status</th><th class="right">Open (days)</th><th></th>
-          </tr></thead><tbody>${body}</tbody></table></div>
-          <div class="dim tiny" style="margin-top:6px">${visible.length} shown. Sorted by days of cover, then dollars. Flagged at $${cfg.minUsd ?? InvWatch.DEFAULTS.minUsd} and up. Hold locations: ${esc((cfg.holdLocations || InvWatch.DEFAULTS.holdLocations).join(", "))}. This page never writes on-hand.</div>`}
-      <div class="dr-section" style="margin-top:18px;cursor:pointer" onclick="_iwToggleSummary()">${IW_STATE.summaryOpen ? "▾" : "▸"} Last 7 days by person</div>
-      ${!IW_STATE.summaryOpen ? "" : (!sm ? `<div class="dim tiny">Loading…</div>` : sm.error ? `<div class="dim tiny">Could not load: ${esc(sm.error)}</div>` : `
-        <div class="tiny" style="margin:4px 0 8px">Flagged ${n.opened} · closed ${n.closed} · still open ${n.stillOpen} (${n.avg} days old on average)${n.repeats.length ? ` · repeat parts: ${n.repeats.map(e => `${esc(e[0])} (${e[1]})`).join(", ")}` : ""}</div>
-        ${sm.users.length === 0 ? `<div class="dim tiny">No adjustments or hold moves since ${esc(sm.since)}.</div>` : `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Who</th><th class="right">Adj in</th><th class="right">$ in</th><th class="right">Adj out</th><th class="right">$ out</th><th class="right">To hold</th><th class="right">$ hold</th><th class="right" title="Adjustments with no description on the document">No description</th></tr></thead><tbody>
-          ${sm.users.map(u => `<tr><td>${esc(u.user)}</td><td class="right num">${u.adjIn}</td><td class="right num">${fmtMoney(u.adjInUsd)}</td><td class="right num">${u.adjOut}</td><td class="right num">${fmtMoney(u.adjOutUsd)}</td><td class="right num">${u.hold}</td><td class="right num">${fmtMoney(u.holdUsd)}</td><td class="right num ${u.noReason ? "text-warn" : ""}">${u.lines ? `${u.noReason} of ${u.lines}` : "—"}</td></tr>`).join("")}
-        </tbody></table></div>`}
-        <div class="row gap-sm" style="margin-top:8px"><button class="btn" onclick="_iwDraftSummary()">Draft weekly summary</button></div>`)}
-      `}
+      ${body}`}
     </div>`;
 }
 
 if (typeof window !== "undefined") {
-  Object.assign(window, { _iwOpen, _iwDraft, _iwDraftList, _iwAnswer, _iwClose, _iwReopen, _iwRunNow, _iwProbe, _iwReload, _iwSetFilter, _iwSetVerdict, _iwSetSearch, _iwSetContacts, _iwToggleSummary, _iwDraftSummary });
+  Object.assign(window, { _iwOpenPart, _iwOpenDoc, _iwDraftRisk, _iwDraftDoc, _iwDraftFlag, _iwDraftDigest, _iwAnswer, _iwClose, _iwReopen, _iwRunNow, _iwProbe, _iwReload, _iwSetView, _iwSetFilter, _iwSetSearch, _iwSetContacts, _iwToggleShort, _iwToggleSummary, _iwDraftSummary });
+  if (!window.__iwTimer) {
+    window.__iwTimer = setInterval(_iwTick, 60000);
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", _iwTick);
+  }
 }
 if (typeof registerRoute === "function") registerRoute("inv-watch", renderInvWatch);
