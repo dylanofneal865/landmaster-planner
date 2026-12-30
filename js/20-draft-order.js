@@ -611,6 +611,11 @@ function _draftRulesCheck(supplier) {
   if (!grp) return null;
   const qtys = {};
   for (const ln of grp.lines) if (!ln._custom) qtys[ln.part.pn] = (qtys[ln.part.pn] || 0) + ln.qty;
+  return _rulesCheck(key, qtys);
+}
+
+// Check a set of quantities as one PO to the supplier behind `key`.
+function _rulesCheck(key, qtys) {
   const stats = {};
   for (const pn of OrderRules.partsFor(key)) {
     const p = DB.parts.find(x => x.pn === pn);
@@ -633,6 +638,68 @@ function _draftRulesCheck(supplier) {
   const ok = c => DB.parts.some(p => p.pn === c.pn) && (qtys[c.pn] > 0 || !draftOrderHas(c.pn));
   if (res.changes.some(c => !ok(c))) { res.unfixable = true; res.changes = res.changes.filter(ok); }
   return res;
+}
+
+/* The same check for the order queues: everything of this supplier's that
+   is queued (any queue) or already drafted, treated as one PO. The queue
+   sizes one part at a time, so on its own it can't show a PO minimum. */
+function _queueRulesCheck(key) {
+  if (typeof OrderRules === "undefined" || !OrderRules.forSupplier(key)) return null;
+  const qtys = {};
+  const groups = draftOrderTotals().supplierGroups;
+  for (const s of Object.keys(groups)) {
+    if (supplierKey(s) !== key) continue;
+    for (const ln of groups[s].lines) if (!ln._custom) qtys[ln.part.pn] = (qtys[ln.part.pn] || 0) + ln.qty;
+  }
+  for (const p of queueParts()) {
+    if (supplierKey(p.supplier) === key && p._suggestedQty > 0 && !draftOrderHas(p.pn)) qtys[p.pn] = p._suggestedQty;
+  }
+  if (!Object.keys(qtys).length) return null;
+  const res = _rulesCheck(key, qtys);
+  const full = { ...qtys };
+  for (const c of res.changes) full[c.pn] = c.to;
+  return { ...res, qtys, full };
+}
+
+// Panel above the queue table, one per supplier with rules in view.
+function _queueRulesHtml(rows) {
+  if (typeof OrderRules === "undefined") return "";
+  return [...new Set(rows.map(p => supplierKey(p.supplier)))].map(key => {
+    const res = _queueRulesCheck(key);
+    if (!res || !res.issues.length) return "";
+    let total = 0;
+    const lines = Object.keys(res.full).map(pn => {
+      const p = DB.parts.find(x => x.pn === pn);
+      if (!p) return "";
+      const item = DRAFT_ORDER.find(d => d.pn === pn);
+      const unit = item && item._costOverride != null ? Number(item._costOverride) : (hasNoOrderCost(p) ? 0 : orderUnitCost(p));
+      total += res.full[pn] * unit;
+      const from = res.qtys[pn] || 0;
+      const why = !from ? "added to meet the minimum" : (from !== res.full[pn] ? `was ${fmtNum(from)}` : (item ? "in draft" : "queued"));
+      return `<div class="mono tiny" style="margin-top:3px"><strong>${fmtNum(res.full[pn])}</strong> ${esc(pn)} <span class="dim">${esc(p.desc || "")} · ${why}</span></div>`;
+    }).join("");
+    return `
+      <div style="margin:12px;padding:10px 12px;border:1px solid var(--warn);border-radius:6px;background:var(--bg-1)">
+        <div style="font-weight:600;font-size:12px">${esc(res.name)} won't take this as is</div>
+        ${res.issues.map(i => `<div class="tiny" style="margin-top:4px">${esc(i.text)}</div>`).join("")}
+        <div style="margin-top:8px;padding-top:6px;border-top:1px solid var(--line-soft)"><div class="dim tiny">Full PO · ${fmtMoney(total)}</div>${lines}</div>
+        ${res.unfixable ? `<div class="tiny" style="margin-top:6px;color:var(--warn)">Some of this can't be filled automatically. Adjust it in the draft.</div>` : ""}
+        ${res.notes.map(n => `<div class="dim tiny" style="margin-top:4px">${esc(n)}</div>`).join("")}
+        <button class="btn sm" style="margin-top:8px" data-rules-key="${esc(key)}" onclick="queueAddFullPO(this.dataset.rulesKey)">Add full PO to draft</button>
+      </div>`;
+  }).join("");
+}
+
+function queueAddFullPO(key) {
+  const res = _queueRulesCheck(key);
+  if (!res) return;
+  for (const pn of Object.keys(res.full)) {
+    const item = DRAFT_ORDER.find(d => d.pn === pn);
+    if (item && Number(item.qty) === res.full[pn]) continue;
+    draftOrderAdd(pn, res.full[pn], item ? undefined : (res.qtys[pn] ? "cycle" : "rules"));
+  }
+  _refreshQueueIfActive();
+  openDraftOrderDrawer();
 }
 
 function _draftRulesHtml(supplier) {
