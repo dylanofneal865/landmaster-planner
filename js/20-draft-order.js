@@ -399,6 +399,7 @@ function openDraftOrderDrawer(opts) {
             <span>${esc(s)}</span>
             <span class="mono dim" data-draft-supplier-subtotal="${esc(s)}">${fmtMoney(grp.subtotal)}</span>
           </div>
+          <div data-draft-rules="${esc(s)}">${_draftRulesHtml(s)}</div>
           <div class="tbl-wrap"><table class="lines-tbl">
             <thead><tr>
               <th>Part</th>
@@ -595,6 +596,82 @@ function openDraftOrderDrawer(opts) {
   // pill passes its click event here; that has no focusAdd and is ignored.
   _draftAddReset();
   if (itemCount === 0 || (opts && opts.focusAdd === true)) _draftAddFocusSearch();
+}
+
+/* =====================================================
+   SUPPLIER ORDER RULES (lib/order-rules.js)
+   Checks each supplier's lines as one PO. Nothing changes on the draft
+   until the buyer clicks the fix button.
+   ===================================================== */
+function _draftRulesCheck(supplier) {
+  if (typeof OrderRules === "undefined") return null;
+  const key = supplierKey(supplier);
+  if (!OrderRules.forSupplier(key)) return null;
+  const grp = draftOrderTotals().supplierGroups[supplier];
+  if (!grp) return null;
+  const qtys = {};
+  for (const ln of grp.lines) if (!ln._custom) qtys[ln.part.pn] = (qtys[ln.part.pn] || 0) + ln.qty;
+  const stats = {};
+  for (const pn of OrderRules.partsFor(key)) {
+    const p = DB.parts.find(x => x.pn === pn);
+    if (!p) continue;
+    const type = String(p.itemType || "").toLowerCase();
+    stats[pn] = {
+      daily: Number(p.daily) || 0,
+      onHand: Number(p.onHand) || 0,
+      onPO: openPOQty(pn),
+      // Parts the fix may ADD to reach a combined minimum. One already on
+      // the draft for another supplier is left alone.
+      canFill: supplierKey(p.supplier) === key && !p.phasingOut
+        && type !== "do_not_order" && type !== "service" && type !== "kit"
+        && (qtys[pn] > 0 || !draftOrderHas(pn)),
+    };
+  }
+  const res = OrderRules.check(key, qtys, stats);
+  // A change to a part that isn't in the catalog, or that is drafted under
+  // another supplier, can't be applied from here.
+  const ok = c => DB.parts.some(p => p.pn === c.pn) && (qtys[c.pn] > 0 || !draftOrderHas(c.pn));
+  if (res.changes.some(c => !ok(c))) { res.unfixable = true; res.changes = res.changes.filter(ok); }
+  return res;
+}
+
+function _draftRulesHtml(supplier) {
+  const res = _draftRulesCheck(supplier);
+  if (!res) return "";
+  const notes = res.notes.map(n => `<div class="dim tiny" style="margin-top:4px">${esc(n)}</div>`).join("");
+  if (!res.issues.length) {
+    return `<div class="tiny" style="margin:0 0 10px;color:var(--ok)">Meets ${esc(res.name)}'s order rules${notes}</div>`;
+  }
+  let extra = 0;
+  const rows = res.changes.map(c => {
+    const p = DB.parts.find(x => x.pn === c.pn);
+    const item = DRAFT_ORDER.find(d => d.pn === c.pn);
+    const unit = item && item._costOverride != null ? Number(item._costOverride) : (hasNoOrderCost(p) ? 0 : orderUnitCost(p));
+    extra += (c.to - c.from) * unit;
+    return `<div class="mono tiny" style="margin-top:3px">${esc(c.pn)} ${c.from ? `${fmtNum(c.from)} → ` : "add "}<strong>${fmtNum(c.to)}</strong> <span class="dim">${esc(p.desc || "")}${c.coverDays == null ? " · no usage" : ` · ${fmtNum(Math.round(c.coverDays))} workdays of cover`}</span></div>`;
+  }).join("");
+  return `
+    <div style="margin:0 0 12px;padding:10px 12px;border:1px solid var(--warn);border-radius:6px;background:var(--bg-1)">
+      <div style="font-weight:600;font-size:12px">Doesn't meet ${esc(res.name)}'s order rules</div>
+      ${res.issues.map(i => `<div class="tiny" style="margin-top:4px">${esc(i.text)}</div>`).join("")}
+      ${rows ? `<div style="margin-top:8px;padding-top:6px;border-top:1px solid var(--line-soft)"><div class="dim tiny">Fix</div>${rows}</div>` : ""}
+      ${res.unfixable ? `<div class="tiny" style="margin-top:6px;color:var(--warn)">Some of this can't be filled automatically. Adjust it by hand.</div>` : ""}
+      ${notes}
+      ${rows ? `<button class="btn sm primary" style="margin-top:8px" data-rules-supplier="${esc(supplier)}" onclick="draftApplyRules(this.dataset.rulesSupplier)">Apply fix (+${fmtMoney(extra)})</button>` : ""}
+    </div>`;
+}
+
+function _draftRefreshRules() {
+  $$("[data-draft-rules]").forEach(el => { el.innerHTML = _draftRulesHtml(el.dataset.draftRules); });
+}
+
+function draftApplyRules(supplier) {
+  const res = _draftRulesCheck(supplier);
+  if (!res || !res.changes.length) return;
+  for (const c of res.changes) draftOrderAdd(c.pn, c.to, draftOrderHas(c.pn) ? undefined : "rules");
+  openDraftOrderDrawer();
+  _refreshQueueIfActive();
+  showToast(`${res.changes.length} line${res.changes.length === 1 ? "" : "s"} updated to ${res.name}'s rules`, "ok");
 }
 
 // Render one sub-row inside a cap-and-split. Read-only qty display, indented
@@ -1264,6 +1341,7 @@ function draftOrderUpdateQty(pn, value) {
   if (headerTotal) headerTotal.textContent = `${itemCount} item${itemCount===1?'':'s'} · ${fmtMoney(grandTotal)}`;
   const footerTotal = $("[data-draft-footer-total]");
   if (footerTotal) footerTotal.textContent = fmtMoney(grandTotal);
+  _draftRefreshRules();
   updateDraftOrderPill();
 }
 
@@ -1524,6 +1602,9 @@ async function generateDraftOrderPDF() {
     showToast("Draft Order is empty", "warn");
     return;
   }
+
+  const broken = Object.keys(supplierGroups).map(_draftRulesCheck).filter(r => r && r.issues.length);
+  if (broken.length && !confirm(`This draft doesn't meet ${broken.map(r => r.name).join(", ")}'s order rules:\n\n${broken.flatMap(r => r.issues.map(i => i.text)).join("\n")}\n\nMake the PDF anyway?`)) return;
 
   showToast("Building PDF…", "info");
 

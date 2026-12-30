@@ -1388,6 +1388,14 @@ function _windowDemandUnits(calendarWindowDays, dailyRatePerWorkday, startDate =
   return workdays * rate;
 }
 
+// Supplier order rules (lib/order-rules.js): round a non-zero suggested
+// qty up to the supplier's minimum and full skids. Suppliers and parts
+// with no rule come back unchanged.
+function _supplierRuleQty(part, qty) {
+  if (!part || !(qty > 0) || typeof OrderRules === "undefined") return qty;
+  return OrderRules.roundPart(supplierKey(part.supplier), part.pn, qty);
+}
+
 // Suggested order qty: cover lead time + safety + a target horizon (e.g., 30 days more).
 // `onPO` is the optional precomputed open-PO qty — saves an openPOQty scan.
 //
@@ -1450,6 +1458,7 @@ function suggestedQty(part, onPO) {
   if (part.packSize && qty > 0) {
     qty = Math.ceil(qty / part.packSize) * part.packSize;
   }
+  qty = _supplierRuleQty(part, qty);
   return qty;
 }
 
@@ -2805,6 +2814,7 @@ function cycleAwareSuggestedQty(part, onPO) {
   let qty = Math.max(0, Math.ceil(target - have));
   if (part.moq && qty > 0) qty = Math.max(qty, Number(part.moq));
   if (part.packSize && qty > 0) qty = Math.ceil(qty / Number(part.packSize)) * Number(part.packSize);
+  qty = _supplierRuleQty(part, qty);
   return qty;
 }
 
