@@ -564,6 +564,7 @@ function renderOrderQueueFor(itemType) {
       <div class="empty-msg">No parts need ordering right now. Looking good.</div>
     </div>
   ` : `
+    ${typeof _queueRulesHtml === "function" ? _queueRulesHtml(filtered) : ""}
     <div class="tbl-wrap oq-tbl-wrap">
               <table class="tbl oq-tbl">
                 <colgroup>
