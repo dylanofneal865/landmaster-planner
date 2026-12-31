@@ -55,6 +55,7 @@
 const { createClient } = require("@supabase/supabase-js");
 const { beat: _beat, fail: _fail, guard: _guard } = require("./_heartbeat.js");
 const Engine = require("../../lib/inv-watch-engine.js");
+const Counts = require("../../lib/inv-count-checks.js");
 const { _applyOp: applyFlagOp } = require("./inv-watch-write.js");
 
 const HB = "inv-watch-sync";
@@ -69,6 +70,12 @@ const BACKFILL_WINDOW_DAYS = 7;
 const REQUEST_TIMEOUT_MS = 100000;
 const UPSERT_BATCH = 500;
 const MAX_PNS_PER_RUN = 400;
+// Raise this when a count-check rule changes: every candidate part is then
+// looked at once more. Otherwise only parts with new transactions are.
+const COUNT_RULES_VERSION = 1;
+// Stock by location and transactions are read from Acumatica a few minutes
+// apart. A part is checked once its newest line is this old.
+const COUNT_SETTLE_MS = 15 * 60000;
 
 const FIELD_CANDIDATES = {
   refNbr: ["RefNbr", "ReferenceNbr", "RefNumber"],
@@ -201,6 +208,7 @@ function configFromEnv(e, stateCfg) {
   return {
     holdLocations: s.holdLocations || list(e.INV_WATCH_HOLD_LOCATIONS, "INVHOLD,LMHOLD"),
     minUnits: Number(s.minUnits ?? e.INV_WATCH_MIN_UNITS ?? 5),
+    countCheck: s.countCheck || null,                 // overrides Engine.DEFAULTS.countCheck, field by field
     minUsd: Number(s.minUsd ?? e.INV_WATCH_MIN_USD ?? 50),
     historyStart: s.historyStart || e.INV_WATCH_HISTORY_START || "2026-01-01",
     historyComplete: s.historyComplete != null ? !!s.historyComplete : String(e.INV_WATCH_HISTORY_COMPLETE || "") === "1",
@@ -255,7 +263,7 @@ function planFlags({ pn, lines, existing, cfg, flagSince, partCost, nowIso, elig
   // A flag someone has emailed or answered is never withdrawn.
   const withdrawn = new Set();
   for (const f of (existing || [])) {
-    if (f.type === "STUCK") continue;                    // owned by the stuck-stock pass
+    if (f.type === "STUCK" || f.type === "COUNT_CHECK") continue;   // owned by the stuck-stock pass and the count pass
     if (f.status !== "open" || f.emailed_at || String(f.reason || "").trim()) continue;
     const now = seen.get(f.key);
     const tooOld = flagSince && String(f.tran_date) < String(flagSince);   // the list starts at flagSince
@@ -266,7 +274,7 @@ function planFlags({ pn, lines, existing, cfg, flagSince, partCost, nowIso, elig
     updates.push({ key: f.key, patch: { status: "closed", closed_at: nowIso, closed_by: "sync", closed_how: "withdrawn", updated_at: nowIso } });
   }
   // Fixed / activity for everything still open on this part.
-  const open = (existing || []).filter(f => f.type !== "STUCK" && f.status !== "closed" && !withdrawn.has(f.key)).map(f => Object.assign({}, f, seen.get(f.key) || {}, { status: f.status, reason: f.reason, fixed_at: f.fixed_at }))
+  const open = (existing || []).filter(f => f.type !== "STUCK" && f.type !== "COUNT_CHECK" && f.status !== "closed" && !withdrawn.has(f.key)).map(f => Object.assign({}, f, seen.get(f.key) || {}, { status: f.status, reason: f.reason, fixed_at: f.fixed_at }))
     .concat(inserts.map(f => Object.assign({ reason: null, fixed_at: null }, f)));
   for (const f of open) {
     const fx = Engine.checkFixed(f, lines, cfg);
@@ -422,7 +430,11 @@ async function candidatePnsSince(supa, sinceIso, holdList) {
   return pns;
 }
 
-async function flagPass({ supa, pns, cfg, flagSince, deadlineAt, log }) {
+// Only what the count checks read. A run can hold 100,000 lines.
+const slimLine = (l) => ({ pn: l.pn, kind: l.kind, doc_type: l.doc_type, tran_type: l.tran_type, source_module: l.source_module, po_receipt: l.po_receipt, so_nbr: l.so_nbr, shipment_nbr: l.shipment_nbr,
+  ref_nbr: l.ref_nbr, location: l.location, to_location: l.to_location, qty: l.qty, direction: l.direction, uom: l.uom, released: l.released, created_on: l.created_on, tran_date: l.tran_date, doc_desc: l.doc_desc });
+
+async function flagPass({ supa, pns, cfg, flagSince, deadlineAt, log, keepLines }) {
   const nowIso = new Date().toISOString();
   let inserted = 0, updated = 0, closed = 0, done = 0, skipped = 0;
   for (const pn of pns) {
@@ -433,6 +445,7 @@ async function flagPass({ supa, pns, cfg, flagSince, deadlineAt, log }) {
       supa.from("parts").select("pn, data").eq("pn", pn).maybeSingle(),
     ]);
     if (ex.error) throw new Error(`inv_watch_flags read failed: ${ex.error.message}`);
+    if (keepLines) keepLines.set(pn, lines.map(slimLine));   // the count pass reads the same lines
     const pdata = (part && part.data && part.data.data) || null;
     const partCost = Number(pdata && pdata.cost) || 0;
     const types = (cfg.flagItemTypes || []).map(x => String(x).toLowerCase());
@@ -453,6 +466,123 @@ async function flagPass({ supa, pns, cfg, flagSince, deadlineAt, log }) {
   }
   log(`flag pass: ${done}/${pns.length} parts (${skipped} not a planner buy/build part), ${inserted} new flags, ${updated} refreshed, ${closed} closed`);
   return { parts: done, of: pns.length, inserted, updated, closed, skipped };
+}
+
+/* ---------------- count checks ---------------- */
+
+async function locationsFor(supa, pns) {
+  const by = new Map(pns.map(pn => [pn, { loc: {}, total: null }]));
+  for (let i = 0; i < pns.length; i += 100) {
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await supa.from("part_locations").select("pn, location, qty").in("pn", pns.slice(i, i + 100)).order("pn", { ascending: true }).order("location", { ascending: true }).range(from, from + 999);
+      if (error) throw new Error(`part_locations read failed: ${error.message}`);
+      for (const r of data || []) {
+        const p = by.get(r.pn);
+        if (!p) continue;
+        if (r.location === "__warehouse__") p.total = (p.total || 0) + (Number(r.qty) || 0);
+        else p.loc[r.location] = (p.loc[r.location] || 0) + (Number(r.qty) || 0);
+      }
+      if (!data || data.length < 1000) break;
+    }
+  }
+  return by;
+}
+async function warehouseRows(supa) {
+  const { count, error } = await supa.from("part_locations").select("pn", { count: "exact", head: true }).eq("location", "__warehouse__");
+  if (error) throw new Error(`part_locations read failed: ${error.message}`);
+  return Number(count) || 0;
+}
+
+// Runs right after the flag pass, over the same parts and the same lines.
+// Parts whose balance cannot be trusted yet (inventory mid-refresh, or a
+// line only minutes old) wait in sync.countPending for the next run.
+async function countPass({ supa, pns, lines, cfg, sync, log, nowIso, deadlineAt }) {
+  const now = nowIso || new Date().toISOString(), nowMs = Date.parse(now);
+  const queue = [...new Set([...(Array.isArray(sync.countPending) ? sync.countPending : []), ...pns])];
+  if (!queue.length) { sync.countPending = []; return { parts: 0, waiting: 0, inserted: 0, closed: 0, skippedTotal: 0 }; }
+  const wait = new Set(queue.slice(MAX_PNS_PER_RUN));
+  const batch = queue.slice(0, MAX_PNS_PER_RUN);
+  const stop = () => { sync.countPending = queue; return { parts: 0, waiting: queue.length, inserted: 0, closed: 0, skippedTotal: 0 }; };
+  if (deadlineAt && Date.now() > deadlineAt) return stop();
+  const base = Number(sync.stuckBaseline) || 0;
+  const before = await warehouseRows(supa);
+  if (before < base * 0.98) { log(`count checks: inventory is mid-refresh (${before} of about ${base} parts); next run`); return stop(); }
+
+  const get = async (pn) => { if (!lines.has(pn)) lines.set(pn, (await linesForPart(supa, pn)).map(slimLine)); return lines.get(pn); };
+  const ready = [];
+  for (const pn of batch) {
+    if (deadlineAt && Date.now() > deadlineAt) { wait.add(pn); continue; }
+    const newest = (await get(pn)).reduce((m, l) => Math.max(m, Date.parse(l.created_on) || 0), 0);
+    if (nowMs - newest < COUNT_SETTLE_MS) wait.add(pn); else ready.push(pn);
+  }
+  // Swaps need the other parts at the same location on the same document.
+  const set = Counts.settings(cfg), since = nowMs - set.windowDays * 86400000;
+  const skip = new Set([...(set.skipLocations || []), ...cfg.holdLocations].map(x => String(x).toUpperCase()));
+  const spots = new Set(), refs = new Set();
+  for (const pn of ready) for (const l of lines.get(pn)) {
+    if (l.kind !== "adjustment" || l.released === false || (Date.parse(l.created_on) || 0) < since || skip.has(String(l.location || "").toUpperCase())) continue;
+    spots.add(`${l.ref_nbr}::${String(l.location || "").toUpperCase()}`); refs.add(l.ref_nbr);
+  }
+  const peers = new Set(), refList = [...refs];
+  for (let i = 0; i < refList.length; i += 50) {
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await supa.from("inv_transactions").select("id, pn, ref_nbr, location").eq("kind", "adjustment").in("ref_nbr", refList.slice(i, i + 50)).order("id", { ascending: true }).range(from, from + 999);
+      if (error) throw new Error(`inv_transactions read failed: ${error.message}`);
+      for (const r of data || []) if (spots.has(`${r.ref_nbr}::${String(r.location || "").toUpperCase()}`)) peers.add(r.pn);
+      if (!data || data.length < 1000) break;
+    }
+  }
+  const need = [...new Set([...ready, ...peers])];
+  for (const pn of need) await get(pn);
+  const locs = await locationsFor(supa, need);
+  if ((await warehouseRows(supa)) < base * 0.98) { log("count checks: inventory started refreshing during the read; next run"); return stop(); }
+
+  const views = new Map(), only = new Set();
+  const known = new Set();
+  for (let i = 0; i < ready.length; i += 200) {
+    const { data, error } = await supa.from("parts").select("pn").in("pn", ready.slice(i, i + 200));
+    if (error) throw new Error(`parts read failed: ${error.message}`);
+    for (const r of data || []) known.add(r.pn);
+  }
+  for (const pn of need) {
+    const p = locs.get(pn), usable = Object.values(p.loc).reduce((a, b) => a + b, 0);
+    if (p.total == null ? usable > 0 : usable > p.total + 0.01) { if (only.has(pn) || ready.includes(pn)) wait.add(pn); continue; }   // half-written
+    views.set(pn, Counts.partView(pn, lines.get(pn), p.loc, p.total == null ? 0 : p.total, cfg));
+    if (known.has(pn) && ready.includes(pn)) only.add(pn);     // any part the planner knows, do-not-order included
+  }
+  const res = Counts.runChecks(views, { cfg, nowIso: now, only });
+  const byPn = new Map(Counts.onePerPart(res.found).map(f => [f.pn, f]));
+  const existing = new Map();
+  const onlyList = [...only];
+  for (let i = 0; i < onlyList.length; i += 50) {
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await supa.from("inv_watch_flags").select("*").in("pn", onlyList.slice(i, i + 50)).order("key", { ascending: true }).range(from, from + 999);
+      if (error) throw new Error(`inv_watch_flags read failed: ${error.message}`);
+      for (const f of data || []) { if (!existing.has(f.pn)) existing.set(f.pn, []); existing.get(f.pn).push(f); }
+      if (!data || data.length < 1000) break;
+    }
+  }
+  let inserted = 0, closed = 0;
+  for (const pn of only) {
+    const plan = Counts.planCounts({ pn, finding: byPn.get(pn) || null, existing: existing.get(pn) || [], view: views.get(pn), cfg, nowIso: now });
+    if (plan.inserts.length) {
+      const { error } = await supa.from("inv_watch_flags").upsert(plan.inserts, { onConflict: "key", ignoreDuplicates: true });
+      if (error) throw new Error(`count flags insert failed: ${error.message}`);
+      inserted += plan.inserts.length;
+    }
+    for (const u of plan.updates) {
+      let w = supa.from("inv_watch_flags").update(u.patch).eq("key", u.key);
+      w = u.reopen ? w.eq("closed_how", "withdrawn") : w.neq("status", "closed");
+      const { error } = await w;
+      if (error) throw new Error(`count flags update failed: ${error.message}`);
+      if (u.patch.status === "closed") closed++;
+      if (u.reopen) inserted++;
+    }
+  }
+  sync.countPending = [...wait];
+  const out = { parts: only.size, waiting: wait.size, inserted, closed, skippedTotal: res.skippedTotal.length };
+  log(`count checks: ${out.parts} parts, ${inserted} new, ${closed} closed, ${out.waiting} waiting, ${out.skippedTotal} with no total check (ledger does not tie)`);
+  return out;
 }
 
 /* ---------------- inbox + daily email ---------------- */
@@ -663,13 +793,16 @@ async function buildDigestState(supa, cfg, contacts, log, now, mem, readOpts) {
   // The email is read in Eastern time: the greeting follows that clock.
   const [y, m, d] = et.iso.split("-").map(Number);
   const asEastern = new Date(y, m - 1, d, et.hour, 0, 0);
-  const mail = Engine.buildDigest(pick, { now: asEastern });
+  // The email is two sections: what the line needs, and what to count.
+  // Hold moves, adjustments and follow-ups stay on the tab.
+  const mail = Engine.buildDigest({ urgent: pick.urgent, countChecks: pick.countChecks }, { now: asEastern });
   const lvl = (l) => sp.risks.filter(r => r.level === l).length;
   const digest = {
     date: et.iso, builtAt: nowIso,
     to: (contacts && contacts.to) || [], cc: (contacts && contacts.cc) || [],
     subject: mail.subject, body: mail.body, lines: mail.lines, count: mail.count,
-    counts: { urgent: pick.urgent.length, fresh: pick.fresh.length, followUps: pick.followUps.length, notFixed: pick.notFixed.length, forOwner: pick.forOwner.length, open: all.length,
+    sheet: mail.sheet,                                   // what the count sheet PDF prints (tools/count-sheet.py)
+    counts: { urgent: pick.urgent.length, countChecks: pick.countChecks.length, countsWaiting: pick.countsWaiting, fresh: 0, followUps: 0, notFixed: 0, forOwner: pick.forOwner.length, open: all.length,
       out: lvl("out"), runningOut: lvl("urgent"), short: lvl("short"), stuckError: stuckErr, sentinels },
     // Parts the line is out of, or about to be, with stock stuck. The task
     // that sends the email tells purchasing about each new one the same day.
@@ -805,6 +938,7 @@ async function runLeased({ o, e, log, supa, t0, bail, state, sync }) {
     // A rescan (asked for through inv-watch-write op "rescan", e.g. after
     // changing thresholds or hold locations) re-queues every candidate
     // part in the flag window, exactly like the end of the first load.
+    if (sync.countVersion !== COUNT_RULES_VERSION) { sync.rescanPending = true; sync.countVersion = COUNT_RULES_VERSION; }
     if (windowMoved) sync.rescanPending = true;          // survives a run that dies before the flag pass
     const rescan = !!(state.config && state.config.rescanRequested) || !!sync.rescanPending;
     const fresh = (backfillJustFinished || rescan) ? new Set([...(await candidatePnsSince(supa, sync.flagSince, cfg.holdLocations)), ...touched]) : touched;
@@ -818,10 +952,20 @@ async function runLeased({ o, e, log, supa, t0, bail, state, sync }) {
     if (openErr) throw new Error(`inv_watch_flags read failed: ${openErr.message}`);
     const refresh = [...new Set((openRows || []).map(r => r.pn))].filter(pn => (backfillJustFinished || rescan || pulled.has(pn)) && !queue.includes(pn));
     const ordered = [...queue, ...refresh].slice(0, MAX_PNS_PER_RUN);
-    const fp = await flagPass({ supa, pns: ordered, cfg, flagSince: sync.flagSince, deadlineAt: o.deadlineAt, log });
+    const keepLines = new Map();
+    const fp = await flagPass({ supa, pns: ordered, cfg, flagSince: sync.flagSince, deadlineAt: o.deadlineAt, log, keepLines });
     const doneSet = new Set(ordered.slice(0, fp.parts));
     sync.pendingPns = queue.filter(pn => !doneSet.has(pn));
     fp.waiting = sync.pendingPns.length;
+
+    // Count checks, over the same parts. The flags above are already saved;
+    // a problem here must not fail the sync. Its parts are tried again.
+    try { fp.countChecks = await countPass({ supa, pns: [...doneSet], lines: keepLines, cfg, sync, log, deadlineAt: o.deadlineAt }); }
+    catch (err) {
+      fp.countChecks = { error: (err && err.message) || String(err) };
+      sync.countPending = [...new Set([...(sync.countPending || []), ...doneSet])];
+      log(`count checks failed: ${fp.countChecks.error}`);
+    }
 
     // Replies and sent-marks recorded by the daily-email task, then today's email.
     let inbox = { applied: 0, failed: 0 }, digestCount = null;
@@ -916,4 +1060,4 @@ exports.handler = _guard(HB, async (event) => {
 exports._runInvWatchSync = runInvWatchSync;
 exports._clientFromEnv = clientFromEnv;
 exports._probe = probe;
-exports._internals = { processInbox, buildDigestState, planStuck, stuckReadSettled, readStuckSettled, easternParts, discoverMap, parseEntry, splitEntries, detectFieldMap, normalizeRow, windowFilter, planFlags, configFromEnv, pullWindow, probe, nextMonthIso, addDaysIso, FIELD_CANDIDATES, REQUIRED };
+exports._internals = { countPass, processInbox, buildDigestState, planStuck, stuckReadSettled, readStuckSettled, easternParts, discoverMap, parseEntry, splitEntries, detectFieldMap, normalizeRow, windowFilter, planFlags, configFromEnv, pullWindow, probe, nextMonthIso, addDaysIso, FIELD_CANDIDATES, REQUIRED };

@@ -193,3 +193,39 @@ transaction read runs every 5 minutes (was 15).
 **Buy queues.** Order, Base BOM, Options and Service queues show a small
 "600 in hold" pill next to a part with stock in hold. It is a flag only:
 on hand and available are not changed. Clicking it opens the part here.
+
+## Count checks (12/31/2026)
+
+`lib/inv-count-checks.js` looks at adjustments and hold moves from the last
+45 days and opens a flag of type `COUNT_CHECK` (key `ref::part::COUNT`) when
+a balance is most likely wrong: posted twice, counted on top, swapped, found
+but still in hold, same stock in two locations, removed with nothing behind
+it, or a warehouse total that does not fit receipts less usage.
+
+- **Settings:** `DEFAULTS.countCheck` in `lib/inv-watch-engine.js` (10 pieces
+  AND 20%, 45 days, 15 items). Raise `COUNT_RULES_VERSION` in the sync when a
+  rule changes so every part is looked at again.
+- **Balances** walk back from what `part_locations` shows now. The total
+  check runs only when the part's ledger adds up to the warehouse total.
+- **When:** inside the existing sync, only for parts with new transactions. A
+  part whose newest line is under 15 minutes old waits for the next run. The
+  first run after deploy looks at every candidate part once.
+- **Closing:** a reply never closes one. A later adjustment or transfer that
+  fixes the balance does, or a person on the tab. One nobody was asked about
+  is withdrawn if it stops being true.
+- Any part the planner knows is checked, do-not-order parts included.
+
+**The daily email now has two sections,** Needed on the line and Please
+count. Hold moves, adjustments and follow-ups stay on the tab and nothing on
+the tab closes because of that. An unanswered count goes back in the next
+email with "Asked before, on M/D." The digest also stores `sheet`, which
+`tools/count-sheet.py` prints as the count sheet PDF.
+
+## The page (12/31/2026): Count Checks replaces Adjustments & Holds
+
+Same route (`inv-watch`), new page: Needed on the line, Please count,
+Counted but not fixed, and Closed. The In hold list, Adjusted in, Documents,
+Draft selected and By person are gone. The sync still records those flags,
+because Needed on the line is built from them. Email and page share one order
+(`countOrder`): removals and total checks last, then biggest percent off.
+The old page read only the newest 1,000 open flags; reads are now paged.
