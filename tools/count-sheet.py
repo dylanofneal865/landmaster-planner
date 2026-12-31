@@ -51,7 +51,7 @@ def main(src, out):
         sys.exit("nothing to count")
     items = len({it["n"] for g in groups.values() for _, it, _ in g})
     locs = sum(len(g) for g in groups.values())
-    W = [0.5, 0.95, 1.1, 2.55, 0.8, 1.15, 2.95]
+    W = [0.5, 1.3, 1.1, 2.3, 0.8, 1.15, 2.85]
     P = lambda s, st=CELL: Paragraph(escape(str(s)), st)
     head = [P("Item", HEADC), P("Location", HEAD), P("Part", HEAD), P("Description", HEAD), P("System", HEADC), P("Counted", HEADC), P("What to check", HEAD)]
     story = [Paragraph("Landmaster Inventory Check Sheet", TITLE),

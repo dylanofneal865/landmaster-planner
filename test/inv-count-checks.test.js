@@ -78,3 +78,12 @@ test("flags: one per part; a closed or answered one stays so until a newer docum
   assert.deepEqual(C.planCounts(args([{ key: "WIA1::P::ADJ", type: "ADJ_IN", ref_nbr: "WIA1", status: "answered", reason: "counted" }])).inserts, [], "answered on the tab");
   assert.equal(C.planCounts(args([Object.assign({}, ins[0], { status: "closed", closed_by: "sync", closed_how: "withdrawn" })])).updates[0].reopen, true);
 });
+test("two findings on one part: each location on the count sheet gets its own note", () => {
+  const f = run({ P: { lines: [adj("P", "W1", "BBFLOOR", 21, "2026-12-29"), adj("P", "W2", "LM0302", 19, "2026-12-30")], loc: { BBFLOOR: 42, LM0302: 19, LM0303: 19 } } }).of("P");
+  assert.equal(f.check, "counted_on_top");
+  const plan = C.planCounts({ pn: "P", finding: f, existing: [], view: null, cfg: {}, nowIso: NOW });
+  const note = Object.fromEntries(plan.inserts[0].evidence.count.rows.map(r => [r.location, r.check]));
+  assert.match(note.BBFLOOR, /^21 added 12\/29 on top/);
+  assert.match(note.LM0302, /^Same quantity shows at/);
+  assert.match(note.LM0303, /^Same quantity shows at/);
+});
