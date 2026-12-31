@@ -72,7 +72,7 @@ const UPSERT_BATCH = 500;
 const MAX_PNS_PER_RUN = 400;
 // Raise this when a count-check rule changes: every candidate part is then
 // looked at once more. Otherwise only parts with new transactions are.
-const COUNT_RULES_VERSION = 1;
+const COUNT_RULES_VERSION = 2;
 // Stock by location and transactions are read from Acumatica a few minutes
 // apart. A part is checked once its newest line is this old.
 const COUNT_SETTLE_MS = 15 * 60000;
