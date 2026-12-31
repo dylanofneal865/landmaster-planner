@@ -10,7 +10,7 @@ const Write = require("../netlify/functions/inv-watch-write.js");
 const I = Sync._internals;
 
 /* ---------- in-memory Supabase ---------- */
-const PK = { inv_transactions: "id", inv_watch_flags: "key", inv_watch_state: "key", sync_heartbeats: "name", audit: "id", parts: "pn", frame_schedule: "fg_sku", inv_watch_inbox: "id", inv_watch_stuck: "pn" };
+const PK = { inv_transactions: "id", inv_watch_flags: "key", inv_watch_state: "key", sync_heartbeats: "name", audit: "id", parts: "pn", frame_schedule: "fg_sku", inv_watch_inbox: "id", inv_watch_stuck: "pn", part_locations: "id" };
 let _autoId = 0;
 function mockSupa() {
   const tables = {};
@@ -18,7 +18,7 @@ function mockSupa() {
   function from(name) {
     const q = { filters: [], orders: [], range: null, single: false, op: "select", payload: null, opts: null };
     const b = {
-      select() { return b; },
+      select(_c, o) { if (o && o.head) q.head = true; return b; },
       eq(c, v) { q.filters.push(r => String(r[c]) === String(v)); return b; },
       neq(c, v) { q.filters.push(r => String(r[c]) !== String(v)); return b; },
       in(c, vs) { const s = new Set(vs.map(String)); q.filters.push(r => s.has(String(r[c]))); return b; },
@@ -55,6 +55,7 @@ function mockSupa() {
       let rows = [...tbl.values()].filter(r => q.filters.every(f => f(r)));
       if (q.op === "update") { for (const r of rows) Object.assign(r, JSON.parse(JSON.stringify(q.payload))); return { data: rows, error: null }; }
       for (const [c, asc] of q.orders.slice().reverse()) rows.sort((x, y) => (String(x[c]) < String(y[c]) ? -1 : String(x[c]) > String(y[c]) ? 1 : 0) * (asc ? 1 : -1));
+      if (q.head) return { data: null, count: rows.length, error: null };
       if (q.range) rows = rows.slice(q.range[0], q.range[1] + 1);
       rows = rows.map(r => JSON.parse(JSON.stringify(r)));
       return q.single ? { data: rows[0] || null, error: null } : { data: rows, error: null };
@@ -473,17 +474,23 @@ test("daily email: stored whole, numbered, with the flag behind each number", as
   supa.T("inv_watch_flags").set("A2", flagRow({ key: "A2", pn: "E", ref_nbr: "WIA00000016", status: "answered", reason: "counted", answered_at: old, emailed_at: old, fixed_at: old }));
   supa.T("inv_watch_flags").set("X1", flagRow({ key: "X1", pn: "Z", ref_nbr: "WIA00000017", status: "closed" }));
   supa.T("inv_watch_flags").set("M1", flagRow({ key: "M1", pn: "A", ref_nbr: "CIA00000018", created_by: "doneal", value: 99999 }));   // purchasing's own adjustment
+  const ck = (o, pct) => flagRow(Object.assign({ type: "COUNT_CHECK", evidence: { count: { check: "removed", pct, rows: [{ location: "LM0418", system: 1, check: "x" }], happened: "519 was removed on 12/30 on WIA00002502.", short: "x" } } }, o));
+  supa.T("inv_watch_flags").set("K1", ck({ key: "K1", pn: "A", ref_nbr: "WIA00002502", qty: 519, status: "emailed", emailed_at: old }, 0.99));
+  supa.T("inv_watch_flags").set("K2", ck({ key: "K2", pn: "B", ref_nbr: "WIA00002502", qty: 50 }, 0.5));
+  supa.T("inv_watch_flags").set("K3", ck({ key: "K3", pn: "C", ref_nbr: "WIA00002502", qty: 90, status: "answered", reason: "0", answered_at: old }, 1));
   const cfg = I.configFromEnv({}, {});
   const d = await I.buildDigestState(supa, cfg, { to: ["inventory@whisperev.com"], cc: [] }, () => {}, new Date());
   assert.deepEqual(d.to, ["inventory@whisperev.com"]);
-  assert.deepEqual(d.lines.map(l => [l.n, l.key, l.section]), [[1, "N2", "fresh"], [2, "N1", "fresh"], [3, "F1", "followUps"], [4, "A1", "notFixed"]]);   // B has 2 days of cover, so it leads
+  assert.deepEqual(d.lines.map(l => [l.n, l.key, l.section]), [[1, "K1", "countChecks"], [2, "K2", "countChecks"]]);   // documents and follow-ups stay on the tab
   assert.deepEqual(d.forOwner.map(f => f.key), ["F2", "M1"]);    // two follow-ups with no reason, and purchasing's own document
   assert.ok(!d.body.includes("CIA00000018"));
   assert.match(d.body, /^Good (morning|afternoon),\n\nThis is an automated message\. Can you please /);
-  assert.match(d.body, /\n1\. [^\n]*\n[^\n]*WIA00000012/);
-  assert.match(d.body, /\n4\. [^\n]*\n[^\n]*WIA00000015/);
-  assert.ok(!d.body.includes("WIA00000017") && !d.body.includes("WIA00000016") && !d.body.includes("WIA00000014"));
-  assert.deepEqual(require("../lib/inv-watch-engine.js").emailViolations(d.body), []);
+  assert.match(d.body, /\n1\. A[^\n]*\nLM0418 shows 1\. 519 was removed on 12\/30 on WIA00002502\. Please count LM0418 and reply with what is there\. Asked before, on \d+\/\d+\.\n/);
+  assert.ok(!/WIA000000\d\d/.test(d.body), "no document list in the email");
+  assert.deepEqual(d.lines.map(l => l.action), ["followup", "emailed"]);
+  assert.deepEqual(d.sheet.map(x => [x.n, x.pn, x.rows[0].location, x.rows[0].system]), [[1, "A", "LM0418", 1], [2, "B", "LM0418", 1]]);
+  assert.deepEqual(require("../lib/inv-watch-engine.js").emailViolations(d.body), ["no-why"]);   // a count does not ask why
+  assert.equal(supa.T("inv_watch_flags").get("N1").status, "open", "nothing on the tab is closed by leaving it out of the email");
   assert.equal(supa.T("inv_watch_state").get("digest").data.subject, d.subject);
 });
 
@@ -584,19 +591,18 @@ test("daily email: parts the line is out of lead it, then one numbered item per 
   supa.T("inv_watch_flags").set("H3", hf({ key: "H3", pn: "D", qty: 7 }));
   const cfg = I.configFromEnv({}, {});
   const d = await I.buildDigestState(supa, cfg, { to: ["inventory@whisperev.com"], cc: [] }, () => {}, new Date());
-  assert.deepEqual(d.lines.map(l => [l.n, l.section, l.action, l.keys]), [[1, "urgent", "emailed", ["H1"]], [2, "urgent", "emailed", [d.lines[1].keys[0]]], [3, "fresh", "emailed", ["H2", "H3"]]]);
+  assert.deepEqual(d.lines.map(l => [l.n, l.section, l.action, l.keys]), [[1, "urgent", "emailed", ["H1"]], [2, "urgent", "emailed", [d.lines[1].keys[0]]]]);
   assert.match(d.body, /Needed on the line:\n\n1\. A( - [^\n]+)?\n600 in hold, moved on \d+\/\d+ on WIR000000050\. 0 available, needed today\./);
   assert.match(d.body, /\n2\. C( - [^\n]+)?\n80 on hand but not in a usable location\. 10 available, about 2 days of use, needed this week\./);
-  assert.match(d.body, /\n3\. WIR000000050 - 2 parts moved to INVHOLD on \d+\/\d+\n40 of B( \([^)]*\))? from LM0417\n7 of D( \([^)]*\))? from LM0417\n/);
   assert.deepEqual(require("../lib/inv-watch-engine.js").emailViolations(d.body), []);
   assert.deepEqual(d.urgent.map(u => [u.pn, u.level, u.stuck]), [["A", "out", 600], ["C", "urgent", 80]]);
-  assert.deepEqual([d.counts.out, d.counts.runningOut, d.counts.urgent, d.counts.fresh], [1, 1, 2, 1]);
+  assert.deepEqual([d.counts.out, d.counts.runningOut, d.counts.urgent, d.counts.fresh], [1, 1, 2, 0]);
   assert.match(d.lines[1].keys[0], /^STUCK::C::\d{4}-\d{2}-\d{2}::\d{4}$/);
   assert.equal(supa.T("inv_watch_flags").get(d.lines[1].keys[0]).type, "STUCK");
   // The email went out: the task records each key with the line's own action, and the sync applies it.
   await supa.from("inv_watch_inbox").insert(d.lines.flatMap(l => l.keys.map(k => ({ action: l.action, flag_key: k, by: "daily email" }))));
   const r = await I.processInbox(supa, () => {});
-  assert.deepEqual([r.applied, r.failed], [4, 0]);
+  assert.deepEqual([r.applied, r.failed], [2, 0]);
   const d2 = await I.buildDigestState(supa, cfg, { to: ["inventory@whisperev.com"], cc: [] }, () => {}, new Date());
   assert.deepEqual(d2.lines.map(l => [l.section, l.action, l.keys.length]), [["urgent", "followup", 1], ["urgent", "followup", 1]], "still out: asked again the next day; the document is not repeated");
 });
@@ -695,4 +701,50 @@ test("an email drafted from the tab is kept word for word, with the flags behind
   assert.equal(row.processed_at, undefined);
   assert.equal((await Write._applyOp(supa, { op: "recordSent", subject: "", body: "x", lines }, {})).ok, false);
   assert.equal((await Write._applyOp(supa, { op: "recordSent", subject: "S", body: "x", lines: [{ n: 1, keys: [] }] }, {})).ok, false);
+});
+
+/* ---------- count checks, through the sync ---------- */
+const ago = (h) => new Date(Date.now() - h * 3600e3).toISOString();
+let _ln = 0;
+const tl = (pn, ref, loc, signed, h, o) => Object.assign({ id: `T${++_ln}`, pn, ref_nbr: ref, line_nbr: String(_ln), kind: "adjustment", doc_type: "Adjustment", location: loc, qty: Math.abs(signed), direction: signed > 0 ? 1 : -1, uom: "EA", released: true, created_on: ago(h), tran_date: ago(h).slice(0, 10), doc_desc: "" }, o || {});
+function countSupa(lines, locs) {
+  const supa = mockSupa();
+  for (const l of lines) supa.T("inv_transactions").set(l.id, l);
+  for (const [pn, m] of Object.entries(locs)) for (const [loc, qty] of Object.entries(m)) supa.T("part_locations").set(`${pn}|${loc}`, { id: `${pn}|${loc}`, pn, location: loc, qty });
+  return supa;
+}
+test("count checks: opened by the sync, a number does not close it, a later adjustment does", async () => {
+  const lines = [tl("A", "WIA00000001", "SP0202", 345, 30)];
+  const supa = countSupa(lines, { A: { SP0202: 690, __warehouse__: 690 } });
+  const cfg = I.configFromEnv({}, {}), sync = {};
+  const run = (pns) => I.countPass({ supa, pns, lines: new Map(), cfg, sync, log: quiet });
+  assert.equal((await run(["A"])).inserted, 1);
+  const f = () => supa.T("inv_watch_flags").get("WIA00000001::A::COUNT");
+  assert.equal(f().type, "COUNT_CHECK");
+  assert.equal((await run(["A"])).inserted, 0, "one flag, not two");
+  await supa.from("inv_watch_inbox").insert([{ action: "emailed", flag_key: f().key }, { action: "answer", flag_key: f().key, text: "0", by: "inv" }]);
+  assert.deepEqual(await I.processInbox(supa, quiet), { applied: 2, failed: 0 });
+  assert.deepEqual([f().status, f().reason], ["answered", "0"], "0 is a real answer, and it does not close the flag");
+  await run(["A"]);
+  assert.equal(f().status, "answered");
+  supa.T("inv_transactions").set("fix", tl("A", "CIA00000002", "SP0202", -345, 1));
+  supa.T("part_locations").get("A|SP0202").qty = 345; supa.T("part_locations").get("A|__warehouse__").qty = 345;
+  assert.equal((await run(["A"])).closed, 1);
+  assert.deepEqual([f().status, f().closed_how], ["closed", "fixed"]);
+});
+test("count checks: a line minutes old waits, and a refresh in progress changes nothing", async () => {
+  const supa = countSupa([tl("A", "WIA00000001", "SP0202", 345, 0.05)], { A: { SP0202: 690, __warehouse__: 690 } });
+  const cfg = I.configFromEnv({}, {}), sync = {};
+  let r = await I.countPass({ supa, pns: ["A"], lines: new Map(), cfg, sync, log: quiet });
+  assert.deepEqual([r.inserted, sync.countPending], [0, ["A"]]);
+  sync.stuckBaseline = 1355;
+  r = await I.countPass({ supa, pns: ["B"], lines: new Map(), cfg, sync, log: quiet });
+  assert.deepEqual([r.parts, sync.countPending], [0, ["A", "B"]]);
+});
+test("count checks: the full sync run is not failed by them, and leaves the other flags alone", async () => {
+  const supa = mockSupa(), ref = { rows: baseFeed() };
+  supa.T("inv_watch_flags").set("K", flagRow({ key: "K", pn: "A", type: "COUNT_CHECK", ref_nbr: "WIA00000077", status: "emailed", emailed_at: ago(48), created_on: ago(72), evidence: { count: { rows: [] } } }));
+  const r = await Sync._runInvWatchSync({ supa, env: ENV, fetchImpl: fakeFetch(ref), log: quiet });
+  assert.ok(r.ok);
+  assert.equal(supa.T("inv_watch_flags").get("K").status, "emailed", "the flag pass does not touch a count check");
 });
