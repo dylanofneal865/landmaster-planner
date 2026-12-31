@@ -738,8 +738,13 @@ test("count checks: a line minutes old waits, and a refresh in progress changes 
   let r = await I.countPass({ supa, pns: ["A"], lines: new Map(), cfg, sync, log: quiet });
   assert.deepEqual([r.inserted, sync.countPending], [0, ["A"]]);
   sync.stuckBaseline = 1355;
-  r = await I.countPass({ supa, pns: ["B"], lines: new Map(), cfg, sync, log: quiet });
+  r = await I.countPass({ supa, pns: ["B"], lines: new Map(), cfg, sync, log: quiet, readOpts: { tries: 2, waitMs: 0 } });
   assert.deepEqual([r.parts, sync.countPending], [0, ["A", "B"]]);
+  // The refresh finishes while the pass is waiting: same run, no lost turn.
+  const s2 = countSupa([tl("A", "WIA00000001", "SP0202", 345, 30)], { A: { SP0202: 690 } }), y2 = { stuckBaseline: 1 };
+  setTimeout(() => s2.T("part_locations").set("w", { id: "w", pn: "A", location: "__warehouse__", qty: 690 }), 30);
+  r = await I.countPass({ supa: s2, pns: ["A"], lines: new Map(), cfg, sync: y2, log: quiet, readOpts: { tries: 10, waitMs: 15 } });
+  assert.deepEqual([r.inserted, y2.countPending], [1, []]);
 });
 test("count checks: the full sync run is not failed by them, and leaves the other flags alone", async () => {
   const supa = mockSupa(), ref = { rows: baseFeed() };
