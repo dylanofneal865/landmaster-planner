@@ -490,13 +490,33 @@ async function locationsFor(supa, pns) {
 async function warehouseRows(supa) {
   const { count, error } = await supa.from("part_locations").select("pn", { count: "exact", head: true }).eq("location", "__warehouse__");
   if (error) throw new Error(`part_locations read failed: ${error.message}`);
-  return Number(count) || 0;
+  if (count != null) return Number(count);
+  const { data, error: e2 } = await supa.from("inv_watch_stuck").select("sentinels").limit(1);   // same number, from the view
+  if (e2) throw new Error(`inv_watch_stuck read failed: ${e2.message}`);
+  return Number(data && data[0] && data[0].sentinels) || 0;
+}
+// The inventory sync deletes and re-inserts part_locations every few
+// minutes. Read it with a full table on both sides of the read, and try
+// again when a refresh is in the way.
+async function settledLocations(supa, pns, base, log, opts) {
+  const o = opts || {}, tries = o.tries || 12, waitMs = o.waitMs == null ? 5000 : o.waitMs;
+  let seen = 0;
+  for (let i = 0; i < tries; i++) {
+    if (i && waitMs) await new Promise(ok => setTimeout(ok, waitMs));
+    seen = await warehouseRows(supa);
+    if (seen < base * 0.98) continue;
+    const locs = await locationsFor(supa, pns);
+    seen = await warehouseRows(supa);
+    if (seen >= base * 0.98) return locs;
+  }
+  log(`count checks: inventory still mid-refresh after ${tries} tries (${seen} of about ${base} parts); next run`);
+  return null;
 }
 
 // Runs right after the flag pass, over the same parts and the same lines.
 // Parts whose balance cannot be trusted yet (inventory mid-refresh, or a
 // line only minutes old) wait in sync.countPending for the next run.
-async function countPass({ supa, pns, lines, cfg, sync, log, nowIso, deadlineAt }) {
+async function countPass({ supa, pns, lines, cfg, sync, log, nowIso, deadlineAt, readOpts }) {
   const now = nowIso || new Date().toISOString(), nowMs = Date.parse(now);
   const queue = [...new Set([...(Array.isArray(sync.countPending) ? sync.countPending : []), ...pns])];
   if (!queue.length) { sync.countPending = []; return { parts: 0, waiting: 0, inserted: 0, closed: 0, skippedTotal: 0 }; }
@@ -505,8 +525,6 @@ async function countPass({ supa, pns, lines, cfg, sync, log, nowIso, deadlineAt 
   const stop = () => { sync.countPending = queue; return { parts: 0, waiting: queue.length, inserted: 0, closed: 0, skippedTotal: 0 }; };
   if (deadlineAt && Date.now() > deadlineAt) return stop();
   const base = Number(sync.stuckBaseline) || 0;
-  const before = await warehouseRows(supa);
-  if (before < base * 0.98) { log(`count checks: inventory is mid-refresh (${before} of about ${base} parts); next run`); return stop(); }
 
   const get = async (pn) => { if (!lines.has(pn)) lines.set(pn, (await linesForPart(supa, pn)).map(slimLine)); return lines.get(pn); };
   const ready = [];
@@ -534,8 +552,8 @@ async function countPass({ supa, pns, lines, cfg, sync, log, nowIso, deadlineAt 
   }
   const need = [...new Set([...ready, ...peers])];
   for (const pn of need) await get(pn);
-  const locs = await locationsFor(supa, need);
-  if ((await warehouseRows(supa)) < base * 0.98) { log("count checks: inventory started refreshing during the read; next run"); return stop(); }
+  const locs = await settledLocations(supa, need, base, log, readOpts);
+  if (!locs) return stop();
 
   const views = new Map(), only = new Set();
   const known = new Set();
